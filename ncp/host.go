@@ -1,0 +1,667 @@
+package ncp
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/jfriend/zncp/converter"
+	"github.com/jfriend/zncp/device"
+	"github.com/jfriend/zncp/ezsp"
+	"github.com/jfriend/zncp/zcl"
+	"github.com/jfriend/zncp/zdo"
+)
+
+// Event kinds emitted by Host.
+const (
+	EventStack       = "stack"
+	EventJoin        = "join"
+	EventLeave       = "leave"
+	EventAnnounce    = "announce"
+	EventReport      = "report"
+	EventCommand     = "command"
+	EventReadRequest = "read_request"
+	EventInfo        = "info"
+	EventRawIncoming = "incoming"
+)
+
+// Event is a host-level notification for CLI / plugins.
+type Event struct {
+	Time              time.Time
+	Kind              string
+	Message           string
+	IEEE              ezsp.EUI64
+	NWK               uint16
+	Endpoint          byte
+	Cluster           uint16
+	Command           byte
+	Payload           []byte
+	ManufCode         uint16
+	DirectionToClient bool
+	Attrs             []converter.Event
+}
+
+type pendingKey struct {
+	cluster uint16
+	seq     byte
+	zcl     bool
+	nwk     uint16
+}
+
+// Host is the long-running coordinator application on top of Session.
+type Host struct {
+	S          *Session
+	Catalog    *device.Catalog
+	Converters *converter.Registry
+	ZDO        *zdo.Client
+	ZCL        *zcl.Client
+
+	mu       sync.Mutex
+	pending  map[pendingKey]chan ezsp.IncomingMessage
+	recent   map[pendingKey]ezsp.IncomingMessage // responses that raced ahead of Wait*
+	events   chan Event
+	coordEUI ezsp.EUI64
+	hasCoord bool
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+
+	handlersMu   sync.RWMutex
+	readHandlers map[uint16]ClusterReadHandler
+
+	iasMu        sync.RWMutex
+	iasZoneTypes map[ezsp.EUI64]uint16
+
+	clockMu sync.RWMutex
+	now     func() time.Time
+	loc     *time.Location
+}
+
+// SetClock overrides the clock and location used by the local Time cluster
+// server. A nil now function defaults to time.Now; a nil location defaults to
+// time.Local. It is safe to call after StartHost.
+func (h *Host) SetClock(now func() time.Time, loc *time.Location) {
+	h.clockMu.Lock()
+	h.now = now
+	h.loc = loc
+	h.clockMu.Unlock()
+}
+
+func (h *Host) clock() (time.Time, *time.Location) {
+	h.clockMu.RLock()
+	nowFn := h.now
+	loc := h.loc
+	h.clockMu.RUnlock()
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	return nowFn(), loc
+}
+
+// StartHost builds a Host, registers the local HA endpoint, and starts the callback pump.
+func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *converter.Registry) (*Host, error) {
+	if reg == nil {
+		reg = converter.DefaultRegistry()
+	}
+	h := &Host{
+		S:            s,
+		Catalog:      cat,
+		Converters:   reg,
+		pending:      make(map[pendingKey]chan ezsp.IncomingMessage),
+		recent:       make(map[pendingKey]ezsp.IncomingMessage),
+		events:       make(chan Event, 128),
+		readHandlers: make(map[uint16]ClusterReadHandler),
+		iasZoneTypes: make(map[ezsp.EUI64]uint16),
+	}
+	h.ZDO = &zdo.Client{T: h}
+	h.ZCL = &zcl.Client{T: h}
+	h.RegisterClusterReadHandler(zcl.ClusterTime, func(_ context.Context, _ ezsp.IncomingMessage, _ zcl.Frame, ids []uint16) ([]zcl.AttributeReport, error) {
+		now, loc := h.clock()
+		return zcl.TimeAttributesAt(ids, now, loc), nil
+	})
+
+	if err := h.configureStack(ctx); err != nil {
+		return nil, err
+	}
+	eui, err := s.EZSP().GetEui64(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h.coordEUI = eui
+	h.hasCoord = true
+
+	pctx, cancel := context.WithCancel(context.Background())
+	h.cancel = cancel
+	h.wg.Add(1)
+	go h.pump(pctx)
+	return h, nil
+}
+
+func (h *Host) configureStack(ctx context.Context) error {
+	ez := h.S.EZSP()
+	// Best-effort policies for Z3 joining; ignore failures on restrictive firmware.
+	_ = ez.SetPolicy(ctx, ezsp.PolicyTrustCenterDecision, ezsp.DecisionAllowJoins|ezsp.DecisionAllowUnsecuredRejoin)
+	_ = ez.SetPolicy(ctx, ezsp.PolicyMessageContents, 1) // pass message contents in callbacks
+	in := []uint16{
+		zcl.ClusterBasic, zcl.ClusterIdentify, zcl.ClusterScenes,
+		zcl.ClusterOnOff, zcl.ClusterLevelControl, zcl.ClusterTime,
+	}
+	out := []uint16{
+		zcl.ClusterBasic, zcl.ClusterOnOff, zcl.ClusterLevelControl,
+		zcl.ClusterTemperature, zcl.ClusterHumidity, zcl.ClusterPowerConfig,
+		zcl.ClusterIASZone,
+		converter.ClusterShellyLightLevel,
+	}
+	return ez.AddEndpoint(ctx, zcl.LocalHAEndpoint, ezsp.ProfileHA, 0x0005, 0, in, out)
+}
+
+func (h *Host) Close() error {
+	if h.cancel != nil {
+		h.cancel()
+	}
+	h.wg.Wait()
+	return h.S.Close()
+}
+
+func (h *Host) Events() <-chan Event { return h.events }
+
+func (h *Host) emit(ev Event) {
+	if ev.Time.IsZero() {
+		ev.Time = time.Now()
+	}
+	select {
+	case h.events <- ev:
+	default:
+	}
+}
+
+func (h *Host) pump(ctx context.Context) {
+	defer h.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case f, ok := <-h.S.EZSP().Callbacks():
+			if !ok {
+				return
+			}
+			h.handleFrame(ctx, f)
+		}
+	}
+}
+
+func (h *Host) handleFrame(ctx context.Context, f ezsp.Frame) {
+	switch f.ID {
+	case ezsp.IDStackStatusHandler:
+		st := byte(0)
+		if len(f.Params) > 0 {
+			st = f.Params[0]
+		}
+		h.emit(Event{Kind: EventStack, Message: fmt.Sprintf("stack status 0x%02x", st)})
+	case ezsp.IDChildJoinHandler:
+		cj, err := ezsp.DecodeChildJoin(f.Params)
+		if err != nil {
+			return
+		}
+		kind := EventLeave
+		msg := "left"
+		if cj.Joining {
+			kind = EventJoin
+			msg = "joined"
+		}
+		h.emit(Event{Kind: kind, IEEE: cj.EUI64, NWK: cj.ChildID, Message: msg})
+	case ezsp.IDIncomingMessageHandler:
+		msg, err := ezsp.DecodeIncomingMessage(f.Params)
+		if err != nil {
+			return
+		}
+		if h.deliverPending(msg) {
+			return
+		}
+		h.handleIncoming(ctx, msg)
+	}
+}
+
+func (h *Host) deliverPending(msg ezsp.IncomingMessage) bool {
+	if len(msg.Contents) < 1 {
+		return false
+	}
+	seq := msg.Contents[0]
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	// ZDO uses seq as first payload byte; ZCL seq is inside the ZCL header.
+	if msg.APS.ProfileID == ezsp.ProfileZDO {
+		key := pendingKey{cluster: msg.APS.ClusterID, seq: seq, zcl: false}
+		if ch, ok := h.pending[key]; ok {
+			select {
+			case ch <- msg:
+			default:
+			}
+			delete(h.pending, key)
+			return true
+		}
+		// Buffer ZDO *responses* that raced ahead of WaitZDO (cluster bit 0x8000).
+		if msg.APS.ClusterID&0x8000 != 0 {
+			h.recent[key] = msg
+			return true
+		}
+		return false
+	}
+	zf, err := zcl.Parse(msg.Contents)
+	if err != nil {
+		return false
+	}
+	key := pendingKey{cluster: msg.APS.ClusterID, seq: zf.Seq, zcl: true, nwk: msg.Sender}
+	if ch, ok := h.pending[key]; ok {
+		select {
+		case ch <- msg:
+		default:
+		}
+		delete(h.pending, key)
+		return true
+	}
+	// Only buffer likely request/response commands, not unsolicited reports.
+	if !zf.ClusterSpecific && (zf.Command == zcl.CmdReadAttributesResponse ||
+		zf.Command == zcl.CmdConfigureReportingResponse ||
+		zf.Command == zcl.CmdWriteAttributesResponse ||
+		zf.Command == zcl.CmdDefaultResponse) {
+		h.recent[key] = msg
+		return true
+	}
+	return false
+}
+
+func (h *Host) handleIncoming(ctx context.Context, msg ezsp.IncomingMessage) {
+	if msg.APS.ProfileID == ezsp.ProfileZDO && msg.APS.ClusterID == zdo.ClusterDeviceAnnce {
+		ann, err := zdo.ParseDeviceAnnce(msg.Contents)
+		if err != nil {
+			return
+		}
+		h.emit(Event{Kind: EventAnnounce, IEEE: ann.EUI64, NWK: ann.NWK, Message: "device announce"})
+		return
+	}
+	if msg.APS.ProfileID != ezsp.ProfileHA {
+		h.emit(Event{Kind: EventRawIncoming, NWK: msg.Sender, Message: fmt.Sprintf("aps cluster 0x%04x %d bytes", msg.APS.ClusterID, len(msg.Contents))})
+		return
+	}
+	zf, err := zcl.DecodeFrame(msg.Contents)
+	if err != nil {
+		return
+	}
+	if !zf.ClusterSpecific && zf.Command == zcl.CmdReportAttributes {
+		h.handleReportAttributes(ctx, msg, zf)
+		return
+	}
+	if !zf.ClusterSpecific && zf.Command == zcl.CmdReadAttributes {
+		h.handleReadAttributes(ctx, msg, zf)
+		return
+	}
+	if zf.ClusterSpecific {
+		h.handleClusterCommand(ctx, msg, zf)
+		return
+	}
+	h.emit(Event{
+		Kind: EventRawIncoming, NWK: msg.Sender,
+		Message: fmt.Sprintf("zcl cluster 0x%04x cmd 0x%02x", msg.APS.ClusterID, zf.Command),
+	})
+}
+
+func (h *Host) handleReportAttributes(ctx context.Context, msg ezsp.IncomingMessage, zf zcl.Frame) {
+	reps, err := zcl.ParseReportAttributes(zf.Payload)
+	if err != nil {
+		return
+	}
+	ieee, _ := h.S.EZSP().LookupEUI64ByNodeId(ctx, msg.Sender)
+	if msg.APS.ClusterID == zcl.ClusterIASZone {
+		for _, r := range reps {
+			if r.ID != zcl.AttrZoneType {
+				continue
+			}
+			if v, ok := r.Uint(); ok {
+				h.setIASZoneType(ieee, uint16(v))
+			}
+		}
+	}
+	attrs := converter.DecodeStandard(ieee, msg.Sender, msg.APS.SourceEndpoint, msg.APS.ClusterID, reps)
+	if rec, ok := h.Catalog.Get(ieee); ok {
+		if def, ok := h.Converters.MatchIASZone(rec.Manufacturer, rec.Model, h.iasZoneType(ieee)); ok {
+			var extra []converter.Event
+			if def.FromReport != nil {
+				extra = append(extra, def.FromReport(ieee, msg.Sender, msg.APS.SourceEndpoint, msg.APS.ClusterID, zf, reps)...)
+			}
+			if msg.APS.ClusterID == zcl.ClusterIASZone && def.FromIASZone != nil {
+				extra = append(extra, def.FromIASZone(ieee, msg.Sender, msg.APS.SourceEndpoint, msg.APS.ClusterID, zf)...)
+			}
+			if len(extra) > 0 {
+				if msg.APS.ClusterID >= 0xfc00 {
+					attrs = extra
+				} else {
+					attrs = mergeCommandAttrs(attrs, extra)
+				}
+			}
+		}
+	}
+	h.emit(Event{Kind: EventReport, IEEE: ieee, NWK: msg.Sender, Attrs: attrs, Message: "report"})
+}
+
+func (h *Host) setIASZoneType(ieee ezsp.EUI64, zoneType uint16) {
+	if ieee.IsZero() || zoneType == 0 {
+		return
+	}
+	h.iasMu.Lock()
+	if h.iasZoneTypes == nil {
+		h.iasZoneTypes = make(map[ezsp.EUI64]uint16)
+	}
+	h.iasZoneTypes[ieee] = zoneType
+	h.iasMu.Unlock()
+}
+
+func (h *Host) iasZoneType(ieee ezsp.EUI64) uint16 {
+	h.iasMu.RLock()
+	defer h.iasMu.RUnlock()
+	return h.iasZoneTypes[ieee]
+}
+
+// --- Transport implementation for zdo/zcl ---
+
+func (h *Host) NextSeq() byte { return h.S.EZSP().NextAPSSequence() }
+
+func (h *Host) SendUnicast(ctx context.Context, dest uint16, aps ezsp.APSFrame, tag byte, msg []byte) (byte, error) {
+	return h.S.EZSP().SendUnicast(ctx, dest, aps, tag, msg)
+}
+
+func (h *Host) SendBroadcast(ctx context.Context, dest uint16, aps ezsp.APSFrame, radius, tag byte, msg []byte) (byte, error) {
+	return h.S.EZSP().SendBroadcast(ctx, dest, aps, radius, tag, msg)
+}
+
+func (h *Host) LookupNodeIdByEUI64(ctx context.Context, e ezsp.EUI64) (uint16, error) {
+	return h.S.EZSP().LookupNodeIdByEUI64(ctx, e)
+}
+
+func (h *Host) CoordinatorEUI64(ctx context.Context) (ezsp.EUI64, error) {
+	if h.hasCoord {
+		return h.coordEUI, nil
+	}
+	return h.S.EZSP().GetEui64(ctx)
+}
+
+func (h *Host) WaitZDO(ctx context.Context, cluster uint16, seq byte, d time.Duration) (ezsp.IncomingMessage, error) {
+	return h.wait(ctx, pendingKey{cluster: cluster, seq: seq, zcl: false}, d)
+}
+
+func (h *Host) WaitZCL(ctx context.Context, nwk uint16, cluster uint16, seq byte, d time.Duration) (ezsp.IncomingMessage, error) {
+	return h.wait(ctx, pendingKey{cluster: cluster, seq: seq, zcl: true, nwk: nwk}, d)
+}
+
+func (h *Host) wait(ctx context.Context, key pendingKey, d time.Duration) (ezsp.IncomingMessage, error) {
+	ch := make(chan ezsp.IncomingMessage, 1)
+	h.mu.Lock()
+	if msg, ok := h.recent[key]; ok {
+		delete(h.recent, key)
+		h.mu.Unlock()
+		return msg, nil
+	}
+	h.pending[key] = ch
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.pending, key)
+		h.mu.Unlock()
+	}()
+	tctx, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	select {
+	case msg := <-ch:
+		return msg, nil
+	case <-tctx.Done():
+		return ezsp.IncomingMessage{}, tctx.Err()
+	}
+}
+
+func (h *Host) ConfigureReporting(ctx context.Context, nwk uint16, ep byte, cluster uint16, entries ...[]byte) error {
+	return h.ZCL.ConfigureReporting(ctx, nwk, ep, cluster, entries...)
+}
+
+// WriteAttributes writes ZCL attributes to a device by NWK address. It
+// implements converter.Hooks.
+func (h *Host) WriteAttributes(ctx context.Context, nwk uint16, ep byte, cluster uint16, records ...zcl.WriteAttr) error {
+	return h.ZCL.WriteAttributes(ctx, nwk, ep, cluster, records...)
+}
+
+func (h *Host) Bind(ctx context.Context, src ezsp.EUI64, srcEP byte, cluster uint16, dst ezsp.EUI64, dstEP byte) error {
+	return h.ZDO.Bind(ctx, src, srcEP, cluster, dst, dstEP)
+}
+
+// PermitJoin opens the network for joining.
+func (h *Host) PermitJoin(ctx context.Context, seconds byte) error {
+	if err := h.S.EZSP().PermitJoining(ctx, seconds); err != nil {
+		return err
+	}
+	_ = h.ZDO.MgmtPermitJoining(ctx, seconds, true)
+	h.emit(Event{Kind: EventInfo, Message: fmt.Sprintf("permit-join %d s", seconds)})
+	return nil
+}
+
+// Interview runs ZDO interview + Basic identity + optional converter setup + binds for reporting.
+func (h *Host) Interview(ctx context.Context, ieee ezsp.EUI64) (device.Record, error) {
+	nwk, err := h.S.EZSP().LookupNodeIdByEUI64(ctx, ieee)
+	if err != nil {
+		return device.Record{}, err
+	}
+	sds, err := h.ZDO.Interview(ctx, nwk)
+	if err != nil {
+		return device.Record{}, err
+	}
+	coord, coordErr := h.CoordinatorEUI64(ctx)
+	// IAS Zone CIE enrollment must happen first, while a sleepy end device is
+	// still awake immediately after Device_annce.
+	for _, sd := range sds {
+		if !containsU16(sd.InClusters, zcl.ClusterIASZone) {
+			continue
+		}
+		if coordErr == nil && !coord.IsZero() {
+			_ = h.ZCL.WriteAttributes(ctx, nwk, sd.Endpoint, zcl.ClusterIASZone,
+				zcl.WriteAttrEUI64(zcl.AttrIASCIEAddress, coord))
+		}
+		_ = h.ZCL.IASZoneEnrollResponse(ctx, nwk, sd.Endpoint,
+			zcl.ZoneEnrollSuccess, zcl.DefaultZoneID)
+		_ = h.ZDO.Bind(ctx, ieee, sd.Endpoint, zcl.ClusterIASZone, coord, zcl.LocalHAEndpoint)
+	}
+	mfr, model := "", ""
+	for _, sd := range sds {
+		hasBasic := false
+		for _, c := range sd.InClusters {
+			if c == zcl.ClusterBasic {
+				hasBasic = true
+				break
+			}
+		}
+		if hasBasic {
+			mfr, model, _ = h.ZCL.BasicIdentity(ctx, nwk, sd.Endpoint)
+			break
+		}
+	}
+	rec := device.FromInterview(ieee, nwk, mfr, model, sds)
+	if prev, ok := h.Catalog.Get(ieee); ok && prev.FriendlyName != "" {
+		rec.FriendlyName = prev.FriendlyName
+	}
+	// Best-effort IAS Zone type read so unknown Shelly model IDs can still be
+	// matched by water-leak / door-window zone type.
+	for _, sd := range sds {
+		if !containsU16(sd.InClusters, zcl.ClusterIASZone) {
+			continue
+		}
+		tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		reps, err := h.ZCL.ReadAttributes(tctx, nwk, sd.Endpoint, zcl.ClusterIASZone, zcl.AttrZoneType)
+		cancel()
+		if err != nil {
+			continue
+		}
+		for _, r := range reps {
+			if r.ID == zcl.AttrZoneType {
+				if v, ok := r.Uint(); ok {
+					h.setIASZoneType(ieee, uint16(v))
+				}
+			}
+		}
+	}
+	for _, sd := range sds {
+		for _, cluster := range []uint16{zcl.ClusterTemperature, zcl.ClusterHumidity, zcl.ClusterOnOff, zcl.ClusterLevelControl, zcl.ClusterPowerConfig} {
+			if !containsU16(sd.InClusters, cluster) {
+				continue
+			}
+			_ = h.ZDO.Bind(ctx, ieee, sd.Endpoint, cluster, coord, zcl.LocalHAEndpoint)
+			switch cluster {
+			case zcl.ClusterTemperature, zcl.ClusterHumidity:
+				entry := zcl.ConfigureReportingEntry(zcl.AttrMeasuredValue, zcl.TypeInt16, 30, 300, []byte{0x0a, 0x00})
+				if cluster == zcl.ClusterHumidity {
+					entry = zcl.ConfigureReportingEntry(zcl.AttrMeasuredValue, zcl.TypeUint16, 30, 300, []byte{0x0a, 0x00})
+				}
+				_ = h.ZCL.ConfigureReporting(ctx, nwk, sd.Endpoint, cluster, entry)
+			case zcl.ClusterOnOff:
+				_ = h.ZCL.ConfigureReporting(ctx, nwk, sd.Endpoint, cluster, zcl.ConfigureReportingEntry(zcl.AttrOnOff, zcl.TypeBool, 0, 300, []byte{1}))
+			case zcl.ClusterLevelControl:
+				_ = h.ZCL.ConfigureReporting(ctx, nwk, sd.Endpoint, cluster, zcl.ConfigureReportingEntry(zcl.AttrCurrentLevel, zcl.TypeUint8, 1, 300, []byte{1}))
+			case zcl.ClusterPowerConfig:
+				_ = h.ZCL.ConfigureReporting(ctx, nwk, sd.Endpoint, cluster, zcl.ConfigureReportingEntry(zcl.AttrBatteryPercentageRemaining, zcl.TypeUint8, 3600, 21600, []byte{1}))
+			}
+		}
+	}
+	if def, ok := h.Converters.MatchIASZone(rec.Manufacturer, rec.Model, h.iasZoneType(ieee)); ok && def.AfterInterview != nil {
+		_ = def.AfterInterview(ctx, h, rec)
+	}
+	if err := h.Catalog.Upsert(rec); err != nil {
+		return rec, err
+	}
+	h.emit(Event{Kind: EventInfo, IEEE: ieee, NWK: nwk, Message: fmt.Sprintf("interviewed %s %s", mfr, model)})
+	return rec, nil
+}
+
+func containsU16(xs []uint16, v uint16) bool {
+	for _, x := range xs {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// OnOff sends an On/Off/Toggle cluster command to a device.
+func (h *Host) OnOff(ctx context.Context, ieee ezsp.EUI64, cmd byte) error {
+	rec, ok := h.Catalog.Get(ieee)
+	if !ok {
+		return fmt.Errorf("ncp: unknown device %s", ieee)
+	}
+	nwk, err := rec.NWKAddr()
+	if err != nil {
+		nwk, err = h.S.EZSP().LookupNodeIdByEUI64(ctx, ieee)
+		if err != nil {
+			return err
+		}
+	}
+	ep := byte(1)
+	for _, e := range rec.Endpoints {
+		if containsU16(e.InClusters, zcl.ClusterOnOff) {
+			ep = e.ID
+			break
+		}
+	}
+	return h.ZCL.OnOff(ctx, nwk, ep, cmd)
+}
+
+// SetLevel moves a dimmer/light to level 0–254.
+func (h *Host) SetLevel(ctx context.Context, ieee ezsp.EUI64, level byte) error {
+	rec, ok := h.Catalog.Get(ieee)
+	if !ok {
+		return fmt.Errorf("ncp: unknown device %s", ieee)
+	}
+	nwk, err := rec.NWKAddr()
+	if err != nil {
+		nwk, err = h.S.EZSP().LookupNodeIdByEUI64(ctx, ieee)
+		if err != nil {
+			return err
+		}
+	}
+	ep := byte(1)
+	for _, e := range rec.Endpoints {
+		if containsU16(e.InClusters, zcl.ClusterLevelControl) {
+			ep = e.ID
+			break
+		}
+	}
+	return h.ZCL.MoveToLevel(ctx, nwk, ep, level, 10, true)
+}
+
+// LeaveDevice asks a device to leave and optionally drops it from the catalog.
+func (h *Host) LeaveDevice(ctx context.Context, ieee ezsp.EUI64, forget bool) error {
+	if err := h.ZDO.Leave(ctx, ieee, false, false); err != nil {
+		return err
+	}
+	if forget {
+		_ = h.Catalog.Remove(ieee)
+	}
+	h.emit(Event{Kind: EventLeave, IEEE: ieee, Message: "leave requested"})
+	return nil
+}
+
+// SetFriendlyName updates the local catalog display name.
+func (h *Host) SetFriendlyName(ieee ezsp.EUI64, name string) error {
+	rec, ok := h.Catalog.Get(ieee)
+	if !ok {
+		return fmt.Errorf("ncp: unknown device %s", ieee)
+	}
+	rec.FriendlyName = name
+	return h.Catalog.Upsert(rec)
+}
+
+// ForgetDevice drops a device from the local catalog without sending Leave.
+func (h *Host) ForgetDevice(ieee ezsp.EUI64) error {
+	return h.Catalog.Remove(ieee)
+}
+
+// ReadAttrs reads ZCL attributes from a device endpoint/cluster.
+func (h *Host) ReadAttrs(ctx context.Context, ieee ezsp.EUI64, ep byte, cluster uint16, ids ...uint16) ([]zcl.AttributeReport, error) {
+	nwk, err := h.S.EZSP().LookupNodeIdByEUI64(ctx, ieee)
+	if err != nil {
+		return nil, err
+	}
+	if ep == 0 {
+		ep = 1
+	}
+	return h.ZCL.ReadAttributes(ctx, nwk, ep, cluster, ids...)
+}
+
+// WriteAttrs writes ZCL attributes to a device identified by IEEE address.
+func (h *Host) WriteAttrs(ctx context.Context, ieee ezsp.EUI64, ep byte, cluster uint16, attrs ...zcl.WriteAttr) error {
+	nwk, err := h.S.EZSP().LookupNodeIdByEUI64(ctx, ieee)
+	if err != nil {
+		return err
+	}
+	if ep == 0 {
+		ep = 1
+	}
+	return h.ZCL.WriteAttributes(ctx, nwk, ep, cluster, attrs...)
+}
+
+// ChildTable walks the NCP child table until entries run out.
+func (h *Host) ChildTable(ctx context.Context) ([]ChildEntry, error) {
+	var out []ChildEntry
+	for i := 0; i < 32; i++ {
+		nwk, eui, nt, err := h.S.EZSP().GetChildData(ctx, byte(i))
+		if err != nil {
+			break
+		}
+		out = append(out, ChildEntry{NWK: nwk, EUI64: eui, NodeType: nt})
+	}
+	return out, nil
+}
+
+// ChildEntry is one NCP child-table row.
+type ChildEntry struct {
+	NWK      uint16
+	EUI64    ezsp.EUI64
+	NodeType byte
+}

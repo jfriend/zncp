@@ -1,0 +1,37 @@
+# Binaries
+/bin/
+/zncp
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test / coverage
+*.test
+*.out
+coverage.txt
+coverage.html
+*.prof
+
+# Go workspace
+go.work
+go.work.sum
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Local state (never commit coordinator backup material)
+.zncp/
+zncp-state/
+*.local.json
+
+# Secrets / captures that may contain network keys
+testdata/live/
+**/ncp-backup.json
+**/install-codes.json

@@ -1,0 +1,89 @@
+{
+  "comment": "UG101 golden ASH frames. Wire is the on-the-wire bytes (stuffed, with Flag). No live keys.",
+  "vectors": [
+    {
+      "name": "rst",
+      "source": "UG101 RST example",
+      "type": "rst",
+      "wire": "c038bc7e"
+    },
+    {
+      "name": "rstack",
+      "source": "UG101 RSTACK(0x02, power-on)",
+      "type": "rstack",
+      "wire": "c102029b7b7e",
+      "data": "0202"
+    },
+    {
+      "name": "ack1_ready",
+      "source": "UG101 ACK(1)+",
+      "type": "ack",
+      "wire": "8160597e",
+      "ackNum": 1,
+      "notReady": false
+    },
+    {
+      "name": "ack6_not_ready",
+      "source": "UG101 ACK(6)-",
+      "type": "ack",
+      "wire": "8e91b67e",
+      "ackNum": 6,
+      "notReady": true
+    },
+    {
+      "name": "nak6_ready",
+      "source": "UG101 NAK(6)+",
+      "type": "nak",
+      "wire": "a634dc7e",
+      "ackNum": 6,
+      "notReady": false
+    },
+    {
+      "name": "nak5_not_ready",
+      "source": "UG101 NAK(5)-",
+      "type": "nak",
+      "wire": "ad85b77e",
+      "ackNum": 5,
+      "notReady": true
+    },
+    {
+      "name": "data_version_cmd_plain",
+      "source": "UG101 DATA(2,5,0) EZSP version command without randomization",
+      "type": "data_plain",
+      "wire": "25000000021aad7e",
+      "frmNum": 2,
+      "ackNum": 5,
+      "reTx": false,
+      "data": "00000002"
+    },
+    {
+      "name": "data_version_cmd",
+      "source": "UG101 DATA(2,5,0) EZSP version command with randomization",
+      "type": "data",
+      "wire": "254221a856a6097e",
+      "frmNum": 2,
+      "ackNum": 5,
+      "reTx": false,
+      "data": "00000002"
+    },
+    {
+      "name": "data_version_rsp_plain",
+      "source": "UG101 DATA(5,3,0) EZSP version response without randomization",
+      "type": "data_plain",
+      "wire": "530080000202113063167e",
+      "frmNum": 5,
+      "ackNum": 3,
+      "reTx": false,
+      "data": "00800002021130"
+    }
+  ],
+  "stuffing": [
+    {"plain": "7e", "stuffed": "7d5e"},
+    {"plain": "7d", "stuffed": "7d5d"},
+    {"plain": "11", "stuffed": "7d31"},
+    {"plain": "13", "stuffed": "7d33"},
+    {"plain": "18", "stuffed": "7d38"},
+    {"plain": "1a", "stuffed": "7d3a"}
+  ],
+  "lfsr": "4221a8542a"
+}
