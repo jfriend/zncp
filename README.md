@@ -2,7 +2,7 @@
 
 **zncp** (*Zigbee **N**etwork **C**o-**P**rocessor host*) is an open-source Go library and CLI for hosting a Zigbee coordinator over Silicon Labs **ASH + EZSP**. It targets TCP-attached co-processors such as the [SLZB-MR5U](https://www.zigbee2mqtt.io/guide/adapters/slzb-06m.html) (`tcp://host:7638`), with a planned second adapter for Texas Instruments **ZNP** radios in the same module.
 
-> **Trademark:** “Zigbee” is a registered trademark of the Connectivity Standards Alliance (CSA). This project is **not** certified by the CSA and makes no compliance claims. The name **zncp** deliberately avoids “Zigbee” in the product identifier.
+> **Trademark:** “Zigbee” is a registered trademark of the Connectivity Standards Alliance (CSA). This project is **not** certified by the CSA and makes no compliance claims.
 
 ## Why this exists
 
