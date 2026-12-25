@@ -143,3 +143,87 @@ func (c *Conn) ExportNetworkKey(ctx context.Context) (key [16]byte, info Network
 func (c *Conn) ExportTCLinkKey(ctx context.Context) ([16]byte, error) {
 	return c.ExportKey(ctx, TCLinkKeyContext())
 }
+
+// EncodeAddTransientLinkKeyParams marshals the legacy addTransientLinkKey
+// request (EZSP < 13, frame 0x00AF): partner EUI64 (LE) + 16-byte key.
+func EncodeAddTransientLinkKeyParams(eui EUI64, key [16]byte) []byte {
+	out := EncodeEUI64LE(eui)
+	return append(out, key[:]...)
+}
+
+// EncodeImportTransientKeyParams marshals secManImportTransientKey
+// (frame 0x0111): partner EUI64 (LE) + 16-byte key, plus a trailing
+// flags byte on EZSP versions below 14. The flags parameter was removed
+// in EZSP v14 (UG600 lists only eui64 + plaintext_key); sending it at
+// v14+ or omitting it below installs a key parsed from the wrong bytes
+// while the NCP still answers OK (#8).
+func EncodeImportTransientKeyParams(protocol uint8, eui EUI64, key [16]byte, flags byte) []byte {
+	out := EncodeAddTransientLinkKeyParams(eui, key)
+	if protocol < 14 {
+		out = append(out, flags)
+	}
+	return out
+}
+
+// AddTransientLinkKey installs a transient link key for eui (which may be
+// WildcardEUI64) using the frame appropriate for the negotiated EZSP
+// version: legacy addTransientLinkKey (0x00AF, EmberStatus response)
+// below v13, secManImportTransientKey (0x0111, sl_status response) on
+// v13+, with the v14 flags difference handled by
+// EncodeImportTransientKeyParams. This mirrors zigbee-herdsman's
+// preJoining routing (ZigBeeAlliance09 for FF:FF:… during join windows).
+func (c *Conn) AddTransientLinkKey(ctx context.Context, eui EUI64, key [16]byte) error {
+	protocol := c.Version().Protocol
+	if protocol < 13 {
+		f, err := c.Call(ctx, IDAddTransientLinkKey, EncodeAddTransientLinkKeyParams(eui, key))
+		if err != nil {
+			return err
+		}
+		if len(f.Params) < 1 {
+			return ErrShort
+		}
+		if f.Params[0] != EmberSuccess {
+			return emberErr("addTransientLinkKey", f.Params[0])
+		}
+		return nil
+	}
+	return c.importTransientKey(ctx, eui, key, 0)
+}
+
+// ImportTransientKey installs a transient link key via
+// secManImportTransientKey (0x0111), sending the flags byte only below
+// EZSP v14. AddTransientLinkKey picks this automatically on v13+;
+// ImportTransientKey is exported for callers that must control flags.
+func (c *Conn) ImportTransientKey(ctx context.Context, eui EUI64, key [16]byte, flags byte) error {
+	return c.importTransientKey(ctx, eui, key, flags)
+}
+
+func (c *Conn) importTransientKey(ctx context.Context, eui EUI64, key [16]byte, flags byte) error {
+	f, err := c.Call(ctx, IDImportTransientKey, EncodeImportTransientKeyParams(c.Version().Protocol, eui, key, flags))
+	if err != nil {
+		return err
+	}
+	// Response is sl_status_t (uint32 LE) per UG100/UG600 and bellows.
+	// Tolerate a single-byte EmberStatus reply from firmware that
+	// follows the older zigbee-herdsman schema: OK is 0 either way.
+	if len(f.Params) >= 4 {
+		if st := binary.LittleEndian.Uint32(f.Params[:4]); st != SLStatusOK {
+			return slErr("importTransientKey", st)
+		}
+		return nil
+	}
+	if len(f.Params) < 1 {
+		return ErrShort
+	}
+	if f.Params[0] != EmberSuccess {
+		return emberErr("importTransientKey", f.Params[0])
+	}
+	return nil
+}
+
+// ClearTransientLinkKeys removes all transient link keys
+// (clearTransientLinkKeys, 0x006B; no request or response parameters).
+func (c *Conn) ClearTransientLinkKeys(ctx context.Context) error {
+	_, err := c.Call(ctx, IDClearTransientLinkKeys, nil)
+	return err
+}

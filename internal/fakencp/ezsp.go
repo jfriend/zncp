@@ -259,6 +259,7 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		}
 		n.mu.Lock()
 		n.permit = f.Params[0]
+		n.permitHistory = append(n.permitHistory, f.Params[0])
 		n.mu.Unlock()
 		return n.rsp(f, ezsp.IDPermitJoining, []byte{ezsp.EmberSuccess}), nil
 
@@ -277,7 +278,86 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		n.endpoint = true
 		return n.rsp(f, ezsp.IDAddEndpoint, []byte{ezsp.EzspSuccess}), nil
 
-	case ezsp.IDSetPolicy, ezsp.IDSetConfigurationValue, ezsp.IDSetManufacturerCode:
+	case ezsp.IDSetPolicy:
+		// Wire: policyId (uint8) + EzspDecisionId (uint8) at every
+		// supported version. Reject anything else so host encoding
+		// regressions surface as errors instead of passing silently.
+		if len(f.Params) == 2 {
+			n.mu.Lock()
+			n.policies = append(n.policies, PolicyRecord{
+				ID: f.Params[0], Decision: f.Params[1], Raw: append([]byte(nil), f.Params...),
+			})
+			st := n.setPolicyStatus
+			proto := n.ProtocolVersion
+			n.mu.Unlock()
+			if proto >= 14 {
+				return n.rsp(f, ezsp.IDSetPolicy, slStatus(uint32(st))), nil
+			}
+			return n.rsp(f, ezsp.IDSetPolicy, []byte{st}), nil
+		}
+		n.mu.Lock()
+		proto := n.ProtocolVersion
+		n.mu.Unlock()
+		if proto >= 14 {
+			return n.rsp(f, ezsp.IDSetPolicy, slStatus(uint32(ezsp.EzspErrorInvalidValue))), nil
+		}
+		return n.rsp(f, ezsp.IDSetPolicy, []byte{ezsp.EzspErrorInvalidValue}), nil
+
+	case ezsp.IDAddTransientLinkKey:
+		if len(f.Params) != 24 {
+			return n.rsp(f, ezsp.IDAddTransientLinkKey, []byte{ezsp.EmberInvalidCall}), nil
+		}
+		eui, err := ezsp.DecodeEUI64LE(f.Params[:8])
+		if err != nil {
+			return n.rsp(f, ezsp.IDAddTransientLinkKey, []byte{ezsp.EmberInvalidCall}), nil
+		}
+		var key [16]byte
+		copy(key[:], f.Params[8:24])
+		n.mu.Lock()
+		n.transientKeys = append(n.transientKeys, TransientKeyRecord{
+			FrameID: ezsp.IDAddTransientLinkKey, EUI64: eui, Key: key, Raw: append([]byte(nil), f.Params...),
+		})
+		st := n.transientStatus
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDAddTransientLinkKey, []byte{byte(st)}), nil
+
+	case ezsp.IDImportTransientKey:
+		// v13 and below carry a trailing flags byte; v14+ dropped it.
+		want := 25
+		n.mu.Lock()
+		if n.ProtocolVersion >= 14 {
+			want = 24
+		}
+		n.mu.Unlock()
+		if len(f.Params) != want {
+			return n.rsp(f, ezsp.IDImportTransientKey, slStatus(ezsp.SLStatusFail)), nil
+		}
+		eui, err := ezsp.DecodeEUI64LE(f.Params[:8])
+		if err != nil {
+			return n.rsp(f, ezsp.IDImportTransientKey, slStatus(ezsp.SLStatusFail)), nil
+		}
+		var key [16]byte
+		copy(key[:], f.Params[8:24])
+		rec := TransientKeyRecord{
+			FrameID: ezsp.IDImportTransientKey, EUI64: eui, Key: key, Raw: append([]byte(nil), f.Params...),
+		}
+		if want == 25 {
+			rec.HasFlags = true
+			rec.Flags = f.Params[24]
+		}
+		n.mu.Lock()
+		n.transientKeys = append(n.transientKeys, rec)
+		st := n.transientStatus
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDImportTransientKey, slStatus(st)), nil
+
+	case ezsp.IDClearTransientLinkKeys:
+		n.mu.Lock()
+		n.clearTransient++
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDClearTransientLinkKeys, nil), nil
+
+	case ezsp.IDSetConfigurationValue, ezsp.IDSetManufacturerCode:
 		return n.rsp(f, f.ID, []byte{ezsp.EzspSuccess}), nil
 
 	case ezsp.IDGetConfigurationValue:

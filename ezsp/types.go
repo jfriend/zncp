@@ -31,6 +31,11 @@ func (e EUI64) IsZero() bool {
 	return e == EUI64{}
 }
 
+// IsWildcard reports whether every byte is 0xFF (matches any device).
+func (e EUI64) IsWildcard() bool {
+	return e == WildcardEUI64
+}
+
 // ParseEUI64 accepts "00124b0000000001" or "00:12:4b:00:00:00:00:01".
 func ParseEUI64(s string) (EUI64, error) {
 	s = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "0x")

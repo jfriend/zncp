@@ -3,6 +3,7 @@ package ncp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -75,6 +76,29 @@ type Host struct {
 	clockMu sync.RWMutex
 	now     func() time.Time
 	loc     *time.Location
+
+	loggerMu sync.RWMutex
+	logger   *slog.Logger
+}
+
+// SetLogger sets the host logger used for info-level diagnostics such as
+// trustCenterJoinHandler decisions. A nil logger (or never calling
+// SetLogger) falls back to slog.Default(), whose output reaches
+// journalctl when the process runs under systemd.
+func (h *Host) SetLogger(l *slog.Logger) {
+	h.loggerMu.Lock()
+	h.logger = l
+	h.loggerMu.Unlock()
+}
+
+func (h *Host) log() *slog.Logger {
+	h.loggerMu.RLock()
+	l := h.logger
+	h.loggerMu.RUnlock()
+	if l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 // SetClock overrides the clock and location used by the local Time cluster
@@ -146,9 +170,24 @@ func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *conver
 
 func (h *Host) configureStack(ctx context.Context) error {
 	ez := h.S.EZSP()
-	// Best-effort policies for Z3 joining; ignore failures on restrictive firmware.
-	_ = ez.SetPolicy(ctx, ezsp.PolicyTrustCenterDecision, ezsp.DecisionAllowJoins|ezsp.DecisionAllowUnsecuredRejoin)
-	_ = ez.SetPolicy(ctx, ezsp.PolicyMessageContents, 1) // pass message contents in callbacks
+	// Trust Center policies are essential for Zigbee 3.0 joining, so a
+	// failure here is fatal instead of silently leaving joins denied
+	// (the previous PolicyTrustCenterDecision=0x07 bug, #8). The
+	// message-contents policy only affects messageSentHandler
+	// callbacks, which this host does not consume, so it is best-effort:
+	// failures are logged rather than discarding them silently.
+	if err := ez.SetPolicy(ctx, ezsp.PolicyTrustCenter, ezsp.DecisionAllowJoins|ezsp.DecisionAllowUnsecuredRejoin); err != nil {
+		return fmt.Errorf("ncp: set trust center policy: %w", err)
+	}
+	// Allow Z3 devices to complete the TCLK update after associating
+	// instead of leaving immediately when the TC ignores their
+	// Trust Center link key request.
+	if err := ez.SetPolicy(ctx, ezsp.PolicyTCKeyRequest, ezsp.DecisionAllowTCKeyRequestsAndSendCurrent); err != nil {
+		return fmt.Errorf("ncp: set TC key request policy: %w", err)
+	}
+	if err := ez.SetPolicy(ctx, ezsp.PolicyMessageContents, ezsp.DecisionMessageTagAndContentsInCallback); err != nil {
+		h.log().Warn("setPolicy message contents in callback failed", "error", err)
+	}
 	// Registers the endpoint only if this ASH session has not already.
 	// When the caller used ResumeNetwork/FormNetwork/Restore first, the
 	// endpoint is already on the (now NETWORK_UP) NCP and must not be
@@ -268,6 +307,30 @@ func (h *Host) handleFrame(ctx context.Context, f ezsp.Frame) {
 			msg = "joined"
 		}
 		h.emit(Event{Kind: kind, IEEE: cj.EUI64, NWK: cj.ChildID, Message: msg})
+	case ezsp.IDTrustCenterJoinHandler:
+		tc, err := ezsp.DecodeTrustCenterJoin(f.Params)
+		if err != nil {
+			h.log().Warn("malformed trustCenterJoinHandler", "error", err, "params_len", len(f.Params))
+			return
+		}
+		h.log().Info("trustCenterJoinHandler",
+			slog.String("eui64", tc.EUI64.String()),
+			slog.Uint64("node_id", uint64(tc.NodeID)),
+			slog.String("device_update", ezsp.DeviceUpdateName(tc.Status)),
+			slog.Uint64("status", uint64(tc.Status)),
+			slog.String("policy_decision", ezsp.JoinDecisionName(tc.PolicyDecision)),
+			slog.Uint64("decision", uint64(tc.PolicyDecision)),
+			slog.Uint64("parent_node_id", uint64(tc.ParentID)),
+		)
+		kind := EventJoin
+		if tc.Status == ezsp.DeviceUpdateDeviceLeft {
+			kind = EventLeave
+		}
+		h.emit(Event{
+			Kind: kind, IEEE: tc.EUI64, NWK: tc.NodeID,
+			Message: fmt.Sprintf("trust center join: status=%s decision=%s parent=0x%04x",
+				ezsp.DeviceUpdateName(tc.Status), ezsp.JoinDecisionName(tc.PolicyDecision), tc.ParentID),
+		})
 	case ezsp.IDIncomingMessageHandler:
 		msg, err := ezsp.DecodeIncomingMessage(f.Params)
 		if err != nil {
@@ -491,11 +554,33 @@ func (h *Host) Bind(ctx context.Context, src ezsp.EUI64, srcEP byte, cluster uin
 }
 
 // PermitJoin opens the network for joining.
+//
+// Opening or extending a window (seconds > 0) first installs the Zigbee
+// 3.0 well-known transient link key (ZigBeeAlliance09) for the wildcard
+// EUI64, so a joining device without an install code can decrypt the
+// network key sent with that key; without it Z3 devices associate and
+// immediately leave (#8). Closing the window (seconds == 0) disables
+// joining and clears transient keys.
 func (h *Host) PermitJoin(ctx context.Context, seconds byte) error {
-	if err := h.S.EZSP().PermitJoining(ctx, seconds); err != nil {
-		return err
+	ez := h.S.EZSP()
+	if seconds > 0 {
+		if err := ez.AddTransientLinkKey(ctx, ezsp.WildcardEUI64, ezsp.ZigBeeAlliance09); err != nil {
+			return fmt.Errorf("ncp: install transient link key: %w", err)
+		}
+		if err := ez.PermitJoining(ctx, seconds); err != nil {
+			return err
+		}
+	} else {
+		if err := ez.PermitJoining(ctx, 0); err != nil {
+			return err
+		}
+		if err := ez.ClearTransientLinkKeys(ctx); err != nil {
+			return fmt.Errorf("ncp: clear transient link keys: %w", err)
+		}
 	}
-	_ = h.ZDO.MgmtPermitJoining(ctx, seconds, true)
+	if err := h.ZDO.MgmtPermitJoining(ctx, seconds, true); err != nil {
+		h.log().Warn("MgmtPermitJoining broadcast failed", "error", err, "seconds", seconds)
+	}
 	h.emit(Event{Kind: EventInfo, Message: fmt.Sprintf("permit-join %d s", seconds)})
 	return nil
 }

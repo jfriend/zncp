@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 	_ "time/tzdata"
@@ -22,7 +24,12 @@ import (
 
 func formHost(t *testing.T) (*ncp.Host, *fakencp.NCP) {
 	t.Helper()
-	fake := &fakencp.NCP{ProtocolVersion: 13}
+	return formHostVersion(t, 13)
+}
+
+func formHostVersion(t *testing.T, proto uint8) (*ncp.Host, *fakencp.NCP) {
+	t.Helper()
+	fake := &fakencp.NCP{ProtocolVersion: proto}
 	rw := fake.Pipe()
 	dir := t.TempDir()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -800,4 +807,225 @@ func hasAttr(attrs []converter.Event, key string, value any) bool {
 		}
 	}
 	return false
+}
+
+// --- Trust Center joining (#8) ---
+
+func policyRecord(fake *fakencp.NCP, id byte) (fakencp.PolicyRecord, bool) {
+	for _, p := range fake.Policies() {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return fakencp.PolicyRecord{}, false
+}
+
+func TestHostConfigureStackPolicies(t *testing.T) {
+	h, fake := formHost(t)
+	_ = h
+
+	tc, ok := policyRecord(fake, ezsp.PolicyTrustCenter)
+	if !ok {
+		t.Fatalf("no EZSP_TRUST_CENTER_POLICY (0x00) set; policies=%v", fake.Policies())
+	}
+	if tc.Decision != byte(ezsp.DecisionAllowJoins|ezsp.DecisionAllowUnsecuredRejoin) {
+		t.Fatalf("trust center decision %#02x, want ALLOW_JOINS|ALLOW_UNSECURED_REJOIN", tc.Decision)
+	}
+	if len(tc.Raw) != 2 || tc.Raw[0] != 0x00 || tc.Raw[1] != 0x03 {
+		t.Fatalf("trust center wire %x, want [00 03]", tc.Raw)
+	}
+
+	tck, ok := policyRecord(fake, ezsp.PolicyTCKeyRequest)
+	if !ok {
+		t.Fatalf("no EZSP_TC_KEY_REQUEST_POLICY (0x05) set; policies=%v", fake.Policies())
+	}
+	if tck.Decision != byte(ezsp.DecisionAllowTCKeyRequestsAndSendCurrent) {
+		t.Fatalf("TC key request decision %#02x, want %#02x (allow + send current key)",
+			tck.Decision, ezsp.DecisionAllowTCKeyRequestsAndSendCurrent)
+	}
+
+	mc, ok := policyRecord(fake, ezsp.PolicyMessageContents)
+	if !ok || mc.Decision != byte(ezsp.DecisionMessageTagAndContentsInCallback) {
+		t.Fatalf("message contents policy %+v, want decision %#02x", mc, ezsp.DecisionMessageTagAndContentsInCallback)
+	}
+
+	// 0x07 is packet-validate; the old bug sent the TC bitmask there.
+	if _, ok := policyRecord(fake, ezsp.PolicyPacketValidate); ok {
+		t.Fatalf("policy 0x07 must not carry the trust-center decision; policies=%v", fake.Policies())
+	}
+}
+
+func TestHostStartFailsWhenTrustCenterPolicyRejected(t *testing.T) {
+	fake := &fakencp.NCP{ProtocolVersion: 13}
+	rw := fake.Pipe()
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	s, err := ncp.Open(ctx, rw, ncp.Options{DataDir: dir, Source: "zncp@test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.FormNetwork(ctx, ncp.FormOpts{Channel: 15}); err != nil {
+		t.Fatal(err)
+	}
+	cat, err := device.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.SetSetPolicyStatus(0x37) // EZSP_ERROR_INVALID_ID
+	_, err = ncp.StartHost(ctx, s, cat, converter.DefaultRegistry())
+	if err == nil {
+		t.Fatal("StartHost must surface a rejected trust-center policy")
+	}
+	if !strings.Contains(err.Error(), "trust center policy") {
+		t.Fatalf("err = %v, want wrapped trust center policy error", err)
+	}
+}
+
+func TestHostPermitJoinInstallsTransientKeyAndClears(t *testing.T) {
+	h, fake := formHost(t)
+	ctx := context.Background()
+
+	if err := h.PermitJoin(ctx, 120); err != nil {
+		t.Fatal(err)
+	}
+	keys := fake.TransientKeys()
+	if len(keys) != 1 {
+		t.Fatalf("transient keys %+v, want 1 install on permit-join", keys)
+	}
+	rec := keys[0]
+	if rec.FrameID != ezsp.IDImportTransientKey {
+		t.Fatalf("frame %#04x, want importTransientKey %#04x on EZSP v13", rec.FrameID, ezsp.IDImportTransientKey)
+	}
+	if !rec.EUI64.IsWildcard() {
+		t.Fatalf("transient key EUI %s, want wildcard FF:FF:FF:FF:FF:FF:FF:FF", rec.EUI64)
+	}
+	if rec.Key != ezsp.ZigBeeAlliance09 {
+		t.Fatalf("transient key %x, want ZigBeeAlliance09 %x", rec.Key, ezsp.ZigBeeAlliance09)
+	}
+	if !rec.HasFlags || rec.Flags != 0 || len(rec.Raw) != 25 {
+		t.Fatalf("v13 transient record flags=%v value=%d rawlen=%d, want flags byte 0, 25 bytes", rec.HasFlags, rec.Flags, len(rec.Raw))
+	}
+	permits := fake.PermitHistory()
+	if len(permits) == 0 || permits[len(permits)-1] != 120 {
+		t.Fatalf("permit history %v, want last 120", permits)
+	}
+
+	// Extending the window re-installs/refreshes the transient key.
+	if err := h.PermitJoin(ctx, 120); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(fake.TransientKeys()); got != 2 {
+		t.Fatalf("transient installs after extend = %d, want 2", got)
+	}
+
+	// Closing the window disables joining and clears transient keys.
+	if err := h.PermitJoin(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.ClearTransientCalls(); got != 1 {
+		t.Fatalf("clearTransientLinkKeys calls %d, want 1", got)
+	}
+	permits = fake.PermitHistory()
+	if permits[len(permits)-1] != 0 {
+		t.Fatalf("permit history %v, want last 0", permits)
+	}
+	if got := len(fake.TransientKeys()); got != 2 {
+		t.Fatalf("transient installs after close = %d, want still 2", got)
+	}
+}
+
+func TestHostPermitJoinTransientKeyV14(t *testing.T) {
+	h, fake := formHostVersion(t, 14)
+	ctx := context.Background()
+	if err := h.PermitJoin(ctx, 30); err != nil {
+		t.Fatal(err)
+	}
+	keys := fake.TransientKeys()
+	if len(keys) != 1 {
+		t.Fatalf("transient keys %+v, want 1", keys)
+	}
+	if keys[0].HasFlags || len(keys[0].Raw) != 24 {
+		t.Fatalf("v14 transient rawlen=%d hasFlags=%v, want 24 bytes no flags", len(keys[0].Raw), keys[0].HasFlags)
+	}
+	if err := h.PermitJoin(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.ClearTransientCalls(); got != 1 {
+		t.Fatalf("clear calls %d, want 1", got)
+	}
+}
+
+func TestHostPermitJoinTransientFailureDoesNotOpen(t *testing.T) {
+	h, fake := formHost(t)
+	ctx := context.Background()
+	fake.SetTransientKeyStatus(1) // SL_STATUS_FAIL
+	err := h.PermitJoin(ctx, 120)
+	if err == nil || !strings.Contains(err.Error(), "transient link key") {
+		t.Fatalf("err = %v, want wrapped transient link key error", err)
+	}
+	for _, s := range fake.PermitHistory() {
+		if s == 120 {
+			t.Fatalf("permit-join opened despite transient install failure: %v", fake.PermitHistory())
+		}
+	}
+	fake.SetTransientKeyStatus(0)
+}
+
+func TestHostTrustCenterJoinLoggingAndEvent(t *testing.T) {
+	h, fake := formHost(t)
+	var buf bytes.Buffer
+	h.SetLogger(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+
+	sensor := fakencp.DefaultSensor()
+	if err := fake.InjectTrustCenterJoin(ezsp.TrustCenterJoin{
+		NodeID:         sensor.NWK,
+		EUI64:          sensor.EUI64,
+		Status:         ezsp.DeviceUpdateUnsecuredJoin,
+		PolicyDecision: ezsp.JoinDecisionUsePreconfiguredKey,
+		ParentID:       0x0000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ev := waitEvent(t, h, ncp.EventJoin, 3*time.Second)
+	if ev.IEEE != sensor.EUI64 || ev.NWK != sensor.NWK {
+		t.Fatalf("join event %+v, want %s/%04x", ev, sensor.EUI64, sensor.NWK)
+	}
+	for _, want := range []string{"unsecured_join", "use_preconfigured_key", "parent=0x0000"} {
+		if !strings.Contains(ev.Message, want) {
+			t.Fatalf("event message %q missing %q", ev.Message, want)
+		}
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"level=INFO",
+		"msg=trustCenterJoinHandler",
+		"eui64=" + sensor.EUI64.String(),
+		"device_update=unsecured_join",
+		"policy_decision=use_preconfigured_key",
+		"parent_node_id=0",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("host log %q missing %q", out, want)
+		}
+	}
+
+	// A leave is dispatched as a leave event and logged at info too.
+	if err := fake.InjectTrustCenterJoin(ezsp.TrustCenterJoin{
+		NodeID:         sensor.NWK,
+		EUI64:          sensor.EUI64,
+		Status:         ezsp.DeviceUpdateDeviceLeft,
+		PolicyDecision: ezsp.JoinDecisionDenyJoin,
+		ParentID:       0x0002,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ev = waitEvent(t, h, ncp.EventLeave, 3*time.Second)
+	if ev.IEEE != sensor.EUI64 || !strings.Contains(ev.Message, "device_left") || !strings.Contains(ev.Message, "deny_join") {
+		t.Fatalf("leave event %+v", ev)
+	}
+	if out = buf.String(); !strings.Contains(out, "device_update=device_left") {
+		t.Fatalf("host log after leave %q missing device_left", out)
+	}
 }
