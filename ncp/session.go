@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jfriend/zncp/backup"
@@ -40,6 +41,16 @@ type Session struct {
 	Dir  Dir
 	Host string
 	Port int
+
+	// Local HA endpoint registration for this ASH session. ASH RST
+	// reboots the NCP and forgets endpoints, so registration is owned
+	// per Session: ensureLocalEndpoint runs before any call that brings
+	// the stack to NETWORK_UP, and StartHost reuses it instead of
+	// sending a second addEndpoint (which a NETWORK_UP NCP rejects
+	// with EzspStatus 0x38). See #6.
+	epMu               sync.Mutex
+	endpointRegistered bool
+	endpointEver       bool
 }
 
 func (s *Session) EZSP() *ezsp.Conn { return s.ez }
@@ -124,6 +135,8 @@ func (s *Session) Info(ctx context.Context) (Info, error) {
 }
 
 // ResumeNetwork calls networkInit so a stored PAN comes back up after ASH reset.
+// The local HA endpoint is registered first, while the stack is still down:
+// once NETWORK_UP, the NCP rejects addEndpoint with EzspStatus 0x38 (#6).
 func (s *Session) ResumeNetwork(ctx context.Context) (byte, error) {
 	st, err := s.ez.NetworkState(ctx)
 	if err != nil {
@@ -131,6 +144,9 @@ func (s *Session) ResumeNetwork(ctx context.Context) (byte, error) {
 	}
 	if st == ezsp.NetworkStatusJoined || st == ezsp.NetworkStatusJoinedNoParent {
 		return st, nil
+	}
+	if err := s.ensureLocalEndpoint(ctx); err != nil {
+		return 0, err
 	}
 	initSt, err := s.ez.NetworkInit(ctx)
 	if err != nil {
@@ -268,9 +284,14 @@ func keyZero(k [16]byte) bool {
 }
 
 // FormNetwork configures Z3 security and forms a coordinator PAN.
+// The local HA endpoint is registered before forming, while the stack
+// is still down (#6).
 func (s *Session) FormNetwork(ctx context.Context, o FormOpts) error {
 	o, err := o.withRandom()
 	if err != nil {
+		return err
+	}
+	if err := s.ensureLocalEndpoint(ctx); err != nil {
 		return err
 	}
 	sec := ezsp.InitialSecurityState{
@@ -295,7 +316,9 @@ func (s *Session) FormNetwork(ctx context.Context, o FormOpts) error {
 	return s.ez.FormNetwork(ctx, p)
 }
 
-// Restore writes backup material to the NCP then forms that PAN.
+// Restore writes backup material to the NCP then forms that PAN. The local
+// HA endpoint is (re-)registered after the factory reset and before
+// forming, while the stack is still down (#6).
 func (s *Session) Restore(ctx context.Context, snap backup.Snapshot) error {
 	if err := s.FactoryReset(ctx); err != nil {
 		return err
@@ -337,13 +360,22 @@ func (s *Session) Restore(ctx context.Context, snap backup.Snapshot) error {
 		NWKUpdateID:   snap.NWKUpdateID,
 		Channels:      chMask,
 	}
+	if err := s.ensureLocalEndpoint(ctx); err != nil {
+		return err
+	}
 	return s.ez.FormNetwork(ctx, p)
 }
 
-// FactoryReset leaves any PAN and clears NVM3 tokens.
+// FactoryReset leaves any PAN and clears NVM3 tokens. Whether the reset
+// also drops the NCP's RAM endpoint table is firmware-dependent, so the
+// session forgets its registration here and the next ensureLocalEndpoint
+// re-registers (tolerating a duplicate only if this session registered
+// the endpoint before the reset; see ensureLocalEndpoint).
 func (s *Session) FactoryReset(ctx context.Context) error {
 	_ = s.ez.LeaveNetwork(ctx)
-	return s.ez.TokenFactoryReset(ctx, false, false)
+	err := s.ez.TokenFactoryReset(ctx, false, false)
+	s.invalidateLocalEndpoint()
+	return err
 }
 
 func (inf Info) Summary() string {

@@ -54,6 +54,7 @@ type NCP struct {
 	active   net.Conn
 	endpoint bool
 	sent     []SentZCL
+	calls    []uint16 // EZSP frame IDs received, in order (all ASH sessions)
 }
 
 // SentZCL is a ZCL/APS frame sent by the host to the fake NCP.
@@ -151,7 +152,9 @@ func (n *NCP) resetLink() {
 	n.seq = 0
 	n.negot = false
 	// ASH RST reboots the stack; tokens (keys/params) remain, the PAN is not up
-	// until networkInit — matching a real Ember NCP.
+	// until networkInit — matching a real Ember NCP. The RAM endpoint table
+	// does not survive the reboot, so a new session must re-register.
+	n.endpoint = false
 	if n.params.RadioChannel != 0 && n.nwkKey != [16]byte{} {
 		n.netStatus = ezsp.NetworkStatusNoNetwork
 	}
@@ -161,6 +164,22 @@ func (n *NCP) applyAck(ack uint8) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.ackRx = ack
+}
+
+// HasEndpoint reports whether the host has registered an endpoint in the
+// current ASH session (cleared by ASH RST, as on a real NCP).
+func (n *NCP) HasEndpoint() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.endpoint
+}
+
+// Calls returns the EZSP frame IDs received so far, across all ASH sessions.
+// Tests use it to assert wire ordering (e.g. addEndpoint before networkInit).
+func (n *NCP) Calls() []uint16 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]uint16(nil), n.calls...)
 }
 
 // Sent returns copies of frames sent by the host so far.

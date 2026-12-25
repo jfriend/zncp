@@ -145,8 +145,10 @@ func (c *Conn) AddEndpoint(ctx context.Context, endpoint byte, profileID, device
 	if len(f.Params) < 1 {
 		return ErrShort
 	}
-	if f.Params[0] != EmberSuccess {
-		return emberErr("addEndpoint", f.Params[0])
+	// addEndpoint returns an EzspStatus (UG100), not an EmberStatus:
+	// 0x38 once NETWORK_UP, 0x36 for a duplicate endpoint.
+	if f.Params[0] != EzspSuccess {
+		return ezspErr("addEndpoint", f.Params[0])
 	}
 	return nil
 }

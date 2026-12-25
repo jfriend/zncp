@@ -21,6 +21,9 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 			return nil, nil
 		}
 	}
+	n.mu.Lock()
+	n.calls = append(n.calls, f.ID)
+	n.mu.Unlock()
 
 	switch f.ID {
 	case ezsp.IDVersion:
@@ -155,6 +158,9 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		n.hasSec = false
 		n.frameCtr = 0
 		n.keySeq = 0
+		// The RAM endpoint table intentionally survives a token wipe in this
+		// model (it is cleared by ASH RST in resetLink). Firmware varies
+		// here; ncp.Session tolerates either outcome after a reset (#6).
 		n.mu.Unlock()
 		return n.rsp(f, ezsp.IDTokenFactoryReset, nil), nil
 
@@ -257,10 +263,19 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		return n.rsp(f, ezsp.IDPermitJoining, []byte{ezsp.EmberSuccess}), nil
 
 	case ezsp.IDAddEndpoint:
+		// UG100: endpoints can be added after reset but not once the stack
+		// is NETWORK_UP (EzspStatus 0x38); a duplicate add while down is
+		// EzspStatus 0x36. See #6.
 		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.netStatus == ezsp.NetworkStatusJoined || n.netStatus == ezsp.NetworkStatusJoinedNoParent {
+			return n.rsp(f, ezsp.IDAddEndpoint, []byte{ezsp.EzspErrorInvalidCall}), nil
+		}
+		if n.endpoint {
+			return n.rsp(f, ezsp.IDAddEndpoint, []byte{ezsp.EzspErrorInvalidValue}), nil
+		}
 		n.endpoint = true
-		n.mu.Unlock()
-		return n.rsp(f, ezsp.IDAddEndpoint, []byte{ezsp.EmberSuccess}), nil
+		return n.rsp(f, ezsp.IDAddEndpoint, []byte{ezsp.EzspSuccess}), nil
 
 	case ezsp.IDSetPolicy, ezsp.IDSetConfigurationValue, ezsp.IDSetManufacturerCode:
 		return n.rsp(f, f.ID, []byte{ezsp.EzspSuccess}), nil

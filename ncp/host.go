@@ -102,6 +102,10 @@ func (h *Host) clock() (time.Time, *time.Location) {
 }
 
 // StartHost builds a Host, registers the local HA endpoint, and starts the callback pump.
+// If the session already registered the endpoint before bringing the network
+// up (ResumeNetwork/FormNetwork/Restore), that registration is reused: a
+// second addEndpoint would be rejected with EzspStatus 0x38 once NETWORK_UP,
+// and 0x38 is never ignored for an endpoint this session did not register (#6).
 func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *converter.Registry) (*Host, error) {
 	if reg == nil {
 		reg = converter.DefaultRegistry()
@@ -145,17 +149,68 @@ func (h *Host) configureStack(ctx context.Context) error {
 	// Best-effort policies for Z3 joining; ignore failures on restrictive firmware.
 	_ = ez.SetPolicy(ctx, ezsp.PolicyTrustCenterDecision, ezsp.DecisionAllowJoins|ezsp.DecisionAllowUnsecuredRejoin)
 	_ = ez.SetPolicy(ctx, ezsp.PolicyMessageContents, 1) // pass message contents in callbacks
-	in := []uint16{
+	// Registers the endpoint only if this ASH session has not already.
+	// When the caller used ResumeNetwork/FormNetwork/Restore first, the
+	// endpoint is already on the (now NETWORK_UP) NCP and must not be
+	// added again; when the network was brought up bypassing the session,
+	// the resulting 0x38 propagates instead of being blanket-ignored.
+	return h.S.ensureLocalEndpoint(ctx)
+}
+
+// localHAEndpointClusters returns the in/out cluster lists for the local
+// HA application endpoint registered on the NCP.
+func localHAEndpointClusters() (in, out []uint16) {
+	in = []uint16{
 		zcl.ClusterBasic, zcl.ClusterIdentify, zcl.ClusterScenes,
 		zcl.ClusterOnOff, zcl.ClusterLevelControl, zcl.ClusterTime,
 	}
-	out := []uint16{
+	out = []uint16{
 		zcl.ClusterBasic, zcl.ClusterOnOff, zcl.ClusterLevelControl,
 		zcl.ClusterTemperature, zcl.ClusterHumidity, zcl.ClusterPowerConfig,
 		zcl.ClusterIASZone,
 		converter.ClusterShellyLightLevel,
 	}
-	return ez.AddEndpoint(ctx, zcl.LocalHAEndpoint, ezsp.ProfileHA, 0x0005, 0, in, out)
+	return in, out
+}
+
+// ensureLocalEndpoint registers the local HA endpoint with EZSP addEndpoint
+// exactly once per ASH session, while the stack is still down. Callers must
+// invoke it before anything brings the stack to NETWORK_UP. A second call
+// in the same session is a no-op and sends nothing on the wire.
+//
+// The one tolerated re-registration error is a duplicate (EzspStatus 0x36)
+// after a factory reset in this same session: firmware differs on whether
+// tokenFactoryReset drops the RAM endpoint table, so if this session
+// registered the endpoint before the reset, a duplicate means it survived
+// and is still registered. EzspStatus 0x38 (invalid call, e.g. NETWORK_UP
+// with no prior registration) is never swallowed.
+func (s *Session) ensureLocalEndpoint(ctx context.Context) error {
+	s.epMu.Lock()
+	defer s.epMu.Unlock()
+	if s.endpointRegistered {
+		return nil
+	}
+	in, out := localHAEndpointClusters()
+	err := s.ez.AddEndpoint(ctx, zcl.LocalHAEndpoint, ezsp.ProfileHA, 0x0005, 0, in, out)
+	if err != nil {
+		if code, ok := ezsp.StatusCode(err); ok && code == ezsp.EzspErrorInvalidValue && s.endpointEver {
+			s.endpointRegistered = true
+			return nil
+		}
+		return err
+	}
+	s.endpointRegistered = true
+	s.endpointEver = true
+	return nil
+}
+
+// invalidateLocalEndpoint forgets the current registration (used after a
+// factory reset) while remembering that this session registered the
+// endpoint at some point, for the duplicate handling above.
+func (s *Session) invalidateLocalEndpoint() {
+	s.epMu.Lock()
+	s.endpointRegistered = false
+	s.epMu.Unlock()
 }
 
 func (h *Host) Close() error {
