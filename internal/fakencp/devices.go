@@ -198,6 +198,29 @@ func cloneFakeDevice(d FakeDevice) FakeDevice {
 
 // InjectIncoming pushes an incomingMessageHandler callback on the active ASH link.
 func (n *NCP) InjectIncoming(msg ezsp.IncomingMessage) error {
+	return n.injectCallback(ezsp.IDIncomingMessageHandler, encodeIncoming(msg))
+}
+
+// InjectTrustCenterJoin pushes a trustCenterJoinHandler callback (0x0024).
+func (n *NCP) InjectTrustCenterJoin(tc ezsp.TrustCenterJoin) error {
+	return n.injectCallback(ezsp.IDTrustCenterJoinHandler, ezsp.EncodeTrustCenterJoin(tc))
+}
+
+// InjectChildJoin pushes a childJoinHandler callback (0x0023).
+func (n *NCP) InjectChildJoin(cj ezsp.ChildJoin) error {
+	p := []byte{cj.Index}
+	if cj.Joining {
+		p = append(p, 1)
+	} else {
+		p = append(p, 0)
+	}
+	p = binary.LittleEndian.AppendUint16(p, cj.ChildID)
+	p = append(p, ezsp.EncodeEUI64LE(cj.EUI64)...)
+	p = append(p, cj.Type)
+	return n.injectCallback(ezsp.IDChildJoinHandler, p)
+}
+
+func (n *NCP) injectCallback(id uint16, params []byte) error {
 	n.mu.Lock()
 	conn := n.active
 	ackNum := n.frmRx
@@ -207,7 +230,7 @@ func (n *NCP) InjectIncoming(msg ezsp.IncomingMessage) error {
 	if conn == nil {
 		return net.ErrClosed
 	}
-	cb := n.callback(ezsp.IDIncomingMessageHandler, encodeIncoming(msg))
+	cb := n.callback(id, params)
 	data, err := ash.Encode(ash.Frame{Type: ash.TypeDATA, FrmNum: frm, AckNum: ackNum, Data: cb})
 	if err != nil {
 		return err

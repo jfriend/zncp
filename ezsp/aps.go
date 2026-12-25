@@ -155,6 +155,100 @@ func DecodeChildJoin(p []byte) (ChildJoin, error) {
 	}, nil
 }
 
+// EmberDeviceUpdate (trustCenterJoinHandler status byte).
+const (
+	DeviceUpdateSecuredRejoin   byte = 0x00
+	DeviceUpdateUnsecuredJoin   byte = 0x01
+	DeviceUpdateDeviceLeft      byte = 0x02
+	DeviceUpdateUnsecuredRejoin byte = 0x03
+)
+
+// DeviceUpdateName names an EmberDeviceUpdate value.
+func DeviceUpdateName(s byte) string {
+	switch s {
+	case DeviceUpdateSecuredRejoin:
+		return "secured_rejoin"
+	case DeviceUpdateUnsecuredJoin:
+		return "unsecured_join"
+	case DeviceUpdateDeviceLeft:
+		return "device_left"
+	case DeviceUpdateUnsecuredRejoin:
+		return "unsecured_rejoin"
+	default:
+		return fmt.Sprintf("0x%02x", s)
+	}
+}
+
+// EmberJoinDecision (trustCenterJoinHandler policyDecision byte).
+const (
+	JoinDecisionUsePreconfiguredKey byte = 0x00
+	JoinDecisionSendKeyInTheClear   byte = 0x01
+	JoinDecisionDenyJoin            byte = 0x02
+	JoinDecisionNoAction            byte = 0x03
+	JoinDecisionAllowRejoinsOnly    byte = 0x04
+)
+
+// JoinDecisionName names an EmberJoinDecision value.
+func JoinDecisionName(d byte) string {
+	switch d {
+	case JoinDecisionUsePreconfiguredKey:
+		return "use_preconfigured_key"
+	case JoinDecisionSendKeyInTheClear:
+		return "send_key_in_the_clear"
+	case JoinDecisionDenyJoin:
+		return "deny_join"
+	case JoinDecisionNoAction:
+		return "no_action"
+	case JoinDecisionAllowRejoinsOnly:
+		return "allow_rejoins_only"
+	default:
+		return fmt.Sprintf("0x%02x", d)
+	}
+}
+
+// TrustCenterJoin is the trustCenterJoinHandler callback (0x0024): the
+// NCP's Trust Center decision for a node that joined, rejoined, or left.
+// Wire: newNodeId (uint16 LE), newNodeEui64 (EUI64 LE), status (uint8
+// EmberDeviceUpdate), policyDecision (uint8 EmberJoinDecision),
+// parentOfNewNodeId (uint16 LE).
+type TrustCenterJoin struct {
+	NodeID         uint16
+	EUI64          EUI64
+	Status         byte
+	PolicyDecision byte
+	ParentID       uint16
+}
+
+const trustCenterJoinSize = 2 + 8 + 1 + 1 + 2
+
+// DecodeTrustCenterJoin reads trustCenterJoinHandler params.
+func DecodeTrustCenterJoin(p []byte) (TrustCenterJoin, error) {
+	if len(p) < trustCenterJoinSize {
+		return TrustCenterJoin{}, ErrShort
+	}
+	e, err := DecodeEUI64LE(p[2:10])
+	if err != nil {
+		return TrustCenterJoin{}, err
+	}
+	return TrustCenterJoin{
+		NodeID:         binary.LittleEndian.Uint16(p[0:2]),
+		EUI64:          e,
+		Status:         p[10],
+		PolicyDecision: p[11],
+		ParentID:       binary.LittleEndian.Uint16(p[12:14]),
+	}, nil
+}
+
+// EncodeTrustCenterJoin marshals trustCenterJoinHandler params (fake NCP / tests).
+func EncodeTrustCenterJoin(tc TrustCenterJoin) []byte {
+	out := make([]byte, 0, trustCenterJoinSize)
+	out = binary.LittleEndian.AppendUint16(out, tc.NodeID)
+	out = append(out, EncodeEUI64LE(tc.EUI64)...)
+	out = append(out, tc.Status, tc.PolicyDecision)
+	out = binary.LittleEndian.AppendUint16(out, tc.ParentID)
+	return out
+}
+
 // EncodeLVBytes prefixes a uint8 length (EZSP messageContents style).
 func EncodeLVBytes(msg []byte) ([]byte, error) {
 	if len(msg) > 255 {

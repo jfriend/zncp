@@ -130,6 +130,10 @@ var ZigBeeAlliance09 = [16]byte{
 	0x6C, 0x69, 0x61, 0x6E, 0x63, 0x65, 0x30, 0x39,
 }
 
+// WildcardEUI64 matches any device; used to install ZigBeeAlliance09 for
+// whichever device joins during a permit-join window.
+var WildcardEUI64 = EUI64{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+
 const (
 	fcCommand  byte = 0x00
 	fcResponse byte = 0x80

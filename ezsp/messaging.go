@@ -10,6 +10,7 @@ import (
 const (
 	IDPermitJoining          uint16 = 0x0022
 	IDChildJoinHandler       uint16 = 0x0023
+	IDTrustCenterJoinHandler uint16 = 0x0024
 	IDSendUnicast            uint16 = 0x0034
 	IDSendBroadcast          uint16 = 0x0036
 	IDSendMulticast          uint16 = 0x0038
@@ -25,6 +26,8 @@ const (
 	IDAddEndpoint            uint16 = 0x0002
 	IDSetManufacturerCode    uint16 = 0x0015
 	IDClearKeyTable          uint16 = 0x00B1
+	IDAddTransientLinkKey    uint16 = 0x00AF
+	IDClearTransientLinkKeys uint16 = 0x006B
 	IDImportTransientKey     uint16 = 0x0111
 )
 
@@ -39,25 +42,49 @@ const (
 	ConfigBindingTableSize        byte = 0x12
 )
 
-// EzspPolicyId subset.
+// EzspPolicyId subset (UG100 Table 3.1 / UG600 §3.1).
+//
+// PolicyTrustCenter (0x00, EZSP_TRUST_CENTER_POLICY) is the policy that
+// decides whether joins are allowed. 0x07 is
+// EZSP_PACKET_VALIDATE_LIBRARY_POLICY, not a trust-center decision; an
+// earlier zncp build misnamed 0x07 PolicyTrustCenterDecision and sent the
+// trust-center bitmask to it, so joins stayed denied (#8).
 const (
-	PolicyTrustCenter        byte = 0x00
-	PolicyBindingMod         byte = 0x01
-	PolicyUnicastReplies     byte = 0x02
-	PolicyPollHandler        byte = 0x03
-	PolicyMessageContents    byte = 0x04
-	PolicyTCKeyRequest       byte = 0x05
-	PolicyAppKeyRequest      byte = 0x06
-	PolicyTrustCenterDecision byte = 0x07
+	PolicyTrustCenter     byte = 0x00
+	PolicyBindingMod      byte = 0x01
+	PolicyUnicastReplies  byte = 0x02
+	PolicyPollHandler     byte = 0x03
+	PolicyMessageContents byte = 0x04
+	PolicyTCKeyRequest    byte = 0x05
+	PolicyAppKeyRequest   byte = 0x06
+	PolicyPacketValidate  byte = 0x07
+	PolicyZLL             byte = 0x08
+	PolicyTCRejoinsWKK    byte = 0x09
 )
 
-// Trust center decision policy: allow joins with standard TC behavior.
+// Trust-center policy decision bitmask (EzspDecisionBitmask). On the wire
+// setPolicy carries an EzspDecisionId (uint8); for PolicyTrustCenter the
+// NCP extracts this bitmask from that byte (all bits fit in the low byte).
 const (
-	DecisionAllowJoins           uint16 = 0x0001
-	DecisionAllowUnsecuredRejoin uint16 = 0x0002
-	DecisionSendKeyInClear       uint16 = 0x0004 // unused; we prefer encrypted
+	DecisionAllowJoins            uint16 = 0x0001
+	DecisionAllowUnsecuredRejoin  uint16 = 0x0002
+	DecisionSendKeyInClear        uint16 = 0x0004 // unused; we prefer encrypted
 	DecisionIgnoreUnsecuredRejoin uint16 = 0x0008
-	DecisionJoinsUseInstallCode  uint16 = 0x0010
+	DecisionJoinsUseInstallCode   uint16 = 0x0010
+	DecisionDeferJoins            uint16 = 0x0020
+)
+
+// EzspDecisionId values for the non-bitmask policies. These are the exact
+// bytes sent in setPolicy; e.g. PolicyTCKeyRequest takes 0x50–0x52, not
+// small integers.
+const (
+	DecisionDenyTCKeyRequests                uint16 = 0x50
+	DecisionAllowTCKeyRequestsAndSendCurrent uint16 = 0x51
+	DecisionAllowTCKeyRequestAndGenerateNew  uint16 = 0x52
+	DecisionDenyAppKeyRequests               uint16 = 0x60
+	DecisionAllowAppKeyRequests              uint16 = 0x61
+	DecisionMessageTagOnlyInCallback         uint16 = 0x40
+	DecisionMessageTagAndContentsInCallback  uint16 = 0x41
 )
 
 // PermitJoining opens the NCP for MAC association for duration seconds (0 = off, 255 ≈ forever).
@@ -108,20 +135,56 @@ func (c *Conn) GetConfigurationValue(ctx context.Context, id byte) (uint16, erro
 	return binary.LittleEndian.Uint16(f.Params[1:3]), nil
 }
 
-// SetPolicy writes an EZSP policy.
+// EncodeSetPolicyParams marshals a setPolicy request for the negotiated
+// protocol version: policyId (uint8) followed by the decision as a single
+// EzspDecisionId byte.
+//
+// The decision is one byte on the wire at every EZSP version UG100/UG600
+// define (v9 through the latest): EzspDecisionId is uint8_t, and for
+// EZSP_TRUST_CENTER_POLICY that byte carries the EzspDecisionBitmask
+// (itself a uint16_t in SDK headers, but always serialized in the low
+// byte — bellows EzspDecisionBitmask is a bitmap8 for this reason). All
+// decision values zncp sends (TC bitmask ≤0x20, TC-key-request 0x50–0x52,
+// message-contents 0x40/0x41) fit in one byte; a decision above 0xFF is
+// rejected rather than silently truncated or sent as a spurious
+// two-byte bitmask the NCP never asked for (#8).
+func EncodeSetPolicyParams(protocol uint8, id byte, decision uint16) ([]byte, error) {
+	_ = protocol // wire width does not change across versions; see above
+	if decision > 0xFF {
+		return nil, fmt.Errorf("ezsp: setPolicy decision 0x%04x does not fit in EzspDecisionId (uint8)", decision)
+	}
+	return []byte{id, byte(decision)}, nil
+}
+
+// SetPolicy writes an EZSP policy. The response status is an EzspStatus
+// byte before EZSP v14 and an sl_status_t (uint32) from v14 on (UG600).
 func (c *Conn) SetPolicy(ctx context.Context, id byte, decision uint16) error {
-	var p [3]byte
-	p[0] = id
-	binary.LittleEndian.PutUint16(p[1:], decision)
-	f, err := c.Call(ctx, IDSetPolicy, p[:])
+	p, err := EncodeSetPolicyParams(c.Version().Protocol, id, decision)
 	if err != nil {
 		return err
 	}
-	if len(f.Params) < 1 || f.Params[0] != EzspSuccess {
-		if len(f.Params) < 1 {
+	f, err := c.Call(ctx, IDSetPolicy, p)
+	if err != nil {
+		return err
+	}
+	return policyStatus(c.Version().Protocol, "setPolicy", f.Params)
+}
+
+func policyStatus(protocol uint8, op string, p []byte) error {
+	if protocol >= 14 {
+		if len(p) < 4 {
 			return ErrShort
 		}
-		return ezspErr("setPolicy", f.Params[0])
+		if st := binary.LittleEndian.Uint32(p[:4]); st != SLStatusOK {
+			return slErr(op, st)
+		}
+		return nil
+	}
+	if len(p) < 1 {
+		return ErrShort
+	}
+	if p[0] != EzspSuccess {
+		return ezspErr(op, p[0])
 	}
 	return nil
 }

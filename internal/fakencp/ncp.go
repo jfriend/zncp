@@ -55,6 +55,83 @@ type NCP struct {
 	endpoint bool
 	sent     []SentZCL
 	calls    []uint16 // EZSP frame IDs received, in order (all ASH sessions)
+
+	policies        []PolicyRecord
+	transientKeys   []TransientKeyRecord
+	clearTransient  int
+	permitHistory   []byte
+	setPolicyStatus byte   // injected setPolicy failure (0 = success)
+	transientStatus uint32 // injected transient-key failure (0 = success)
+}
+
+// PolicyRecord is one setPolicy call seen by the fake NCP.
+type PolicyRecord struct {
+	ID       byte
+	Decision byte
+	Raw      []byte
+}
+
+// TransientKeyRecord is one addTransientLinkKey / importTransientKey call.
+type TransientKeyRecord struct {
+	FrameID  uint16
+	EUI64    ezsp.EUI64
+	Key      [16]byte
+	HasFlags bool
+	Flags    byte
+	Raw      []byte
+}
+
+// SetSetPolicyStatus makes subsequent setPolicy calls fail with this
+// status (EzspStatus byte below EZSP v14, sl_status low bytes at v14+).
+func (n *NCP) SetSetPolicyStatus(st byte) {
+	n.mu.Lock()
+	n.setPolicyStatus = st
+	n.mu.Unlock()
+}
+
+// SetTransientKeyStatus makes subsequent transient-key installs fail
+// with this status (sl_status for importTransientKey, EmberStatus low
+// byte for the legacy addTransientLinkKey).
+func (n *NCP) SetTransientKeyStatus(st uint32) {
+	n.mu.Lock()
+	n.transientStatus = st
+	n.mu.Unlock()
+}
+
+// Policies returns copies of setPolicy calls received so far.
+func (n *NCP) Policies() []PolicyRecord {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]PolicyRecord, len(n.policies))
+	for i, p := range n.policies {
+		out[i] = PolicyRecord{ID: p.ID, Decision: p.Decision, Raw: append([]byte(nil), p.Raw...)}
+	}
+	return out
+}
+
+// TransientKeys returns copies of transient-key installs received so far.
+func (n *NCP) TransientKeys() []TransientKeyRecord {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]TransientKeyRecord, len(n.transientKeys))
+	for i, k := range n.transientKeys {
+		out[i] = TransientKeyRecord{FrameID: k.FrameID, EUI64: k.EUI64, Key: k.Key, HasFlags: k.HasFlags, Flags: k.Flags, Raw: append([]byte(nil), k.Raw...)}
+	}
+	return out
+}
+
+// ClearTransientCalls returns how many clearTransientLinkKeys calls arrived.
+func (n *NCP) ClearTransientCalls() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.clearTransient
+}
+
+// PermitHistory returns every permitJoining duration received, in order.
+func (n *NCP) PermitHistory() []byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]byte(nil), n.permitHistory...)
 }
 
 // SentZCL is a ZCL/APS frame sent by the host to the fake NCP.
