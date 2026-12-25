@@ -139,11 +139,11 @@ func (c *Conn) LeaveNetwork(ctx context.Context) error {
 }
 
 func emberErr(op string, st byte) error {
-	return fmt.Errorf("%w: %s ember status 0x%02x", ErrStatus, op, st)
+	return &StatusError{Op: op, Kind: "ember", Status: st}
 }
 
 func ezspErr(op string, st byte) error {
-	return fmt.Errorf("%w: %s ezsp status 0x%02x", ErrStatus, op, st)
+	return &StatusError{Op: op, Kind: "ezsp", Status: st}
 }
 
 func slErr(op string, st uint32) error {

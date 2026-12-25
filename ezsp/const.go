@@ -44,7 +44,9 @@ const (
 
 // EzspStatus (uint8) values.
 const (
-	EzspSuccess byte = 0x00
+	EzspSuccess           byte = 0x00
+	EzspErrorInvalidValue byte = 0x36 // SL_ZIGBEE_EZSP_ERROR_INVALID_VALUE (e.g. duplicate endpoint)
+	EzspErrorInvalidCall  byte = 0x38 // SL_ZIGBEE_EZSP_ERROR_INVALID_CALL (e.g. addEndpoint after NETWORK_UP)
 )
 
 // sl_Status (uint32, little-endian on the wire).
