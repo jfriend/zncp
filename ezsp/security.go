@@ -3,6 +3,7 @@ package ezsp
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 )
 
 // SetInitialSecurityState configures keys used on the next form/join.
@@ -121,6 +122,55 @@ func (c *Conn) GetNWKFrameCounter(ctx context.Context) (uint32, error) {
 		return 0, ErrShort
 	}
 	return binary.LittleEndian.Uint32(f.Params[2:6]), nil
+}
+
+// EncodeSetValueParams marshals a setValue (0x00AB) request in EZSP v13
+// frame format: valueId (uint8) followed by an LVBytes value (length
+// uint8 + payload), matching bellows' setValue schema and the existing
+// SetNWKFrameCounter encoding. For
+// ValueForceTxAfterFailedCcaAttempts (0x3A), which bellows writes as
+// uint8_t(1), the wire bytes are therefore [0x3A 0x01 0x01] (#12).
+func EncodeSetValueParams(id byte, value []byte) []byte {
+	p := make([]byte, 0, 2+len(value))
+	p = append(p, id, byte(len(value)))
+	return append(p, value...)
+}
+
+// SetValue writes an EZSP value id with an LVBytes payload.
+func (c *Conn) SetValue(ctx context.Context, id byte, value []byte) error {
+	if len(value) > 0xFF {
+		return fmt.Errorf("ezsp: setValue 0x%02x payload too long (%d bytes)", id, len(value))
+	}
+	f, err := c.Call(ctx, IDSetValue, EncodeSetValueParams(id, value))
+	if err != nil {
+		return err
+	}
+	if len(f.Params) < 1 {
+		return ErrShort
+	}
+	if f.Params[0] != EzspSuccess {
+		return ezspErr("setValue", f.Params[0])
+	}
+	return nil
+}
+
+// GetValue reads an EZSP value id (status byte + LVBytes payload).
+func (c *Conn) GetValue(ctx context.Context, id byte) ([]byte, error) {
+	f, err := c.Call(ctx, IDGetValue, []byte{id})
+	if err != nil {
+		return nil, err
+	}
+	if len(f.Params) < 2 {
+		return nil, ErrShort
+	}
+	if f.Params[0] != EzspSuccess {
+		return nil, ezspErr("getValue", f.Params[0])
+	}
+	n := int(f.Params[1])
+	if len(f.Params) < 2+n {
+		return nil, ErrShort
+	}
+	return append([]byte(nil), f.Params[2:2+n]...), nil
 }
 
 // ExportNetworkKey is exportKey(NETWORK) plus getNetworkKeyInfo.

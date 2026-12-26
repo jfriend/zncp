@@ -206,6 +206,12 @@ func StartHostWithOptions(ctx context.Context, s *Session, cat *device.Catalog, 
 }
 
 func (h *Host) configureStack(ctx context.Context) error {
+	// Ensure the pre-network stack config ran before the endpoint
+	// below. On the usual Open -> Resume/Form -> StartHost path it
+	// already ran inside Open, so this is a no-op once NETWORK_UP (#12).
+	if err := h.S.ensureStackConfigured(ctx); err != nil {
+		return err
+	}
 	ez := h.S.EZSP()
 	// Trust Center policies are essential for Zigbee 3.0 joining, so a
 	// failure here is fatal instead of silently leaving joins denied
@@ -278,12 +284,19 @@ func (h *Host) logStartupSummary(ctx context.Context) {
 		attr string
 	}{
 		{ezsp.ConfigPacketBufferCount, "config_packet_buffer_count"},
-		{ezsp.ConfigAPSUnicastTableSize, "config_aps_unicast_table_size"},
+		{ezsp.ConfigAPSUnicastMessageCount, "config_aps_unicast_message_count"},
 		{ezsp.ConfigBindingTableSize, "config_binding_table_size"},
+		{ezsp.ConfigAddressTableSize, "config_address_table_size"},
 		{ezsp.ConfigTCAddressCacheSize, "config_tc_address_cache_size"},
 		{ezsp.ConfigSourceRouteTableSize, "config_source_route_table_size"},
-		{ezsp.ConfigEndDeviceBindingTimeout, "config_end_device_binding_timeout"},
+		{ezsp.ConfigIndirectTransmissionTimeout, "config_indirect_transmission_timeout_ms"},
+		{ezsp.ConfigFragmentWindowSize, "config_fragment_window_size"},
+		{ezsp.ConfigEndDeviceBindTimeout, "config_end_device_bind_timeout"},
 		{ezsp.ConfigKeyTableSize, "config_key_table_size"},
+		{ezsp.ConfigStackProfile, "config_stack_profile"},
+		{ezsp.ConfigSecurityLevel, "config_security_level"},
+		{ezsp.ConfigMaxEndDeviceChildren, "config_max_end_device_children"},
+		{ezsp.ConfigEndDevicePollTimeout, "config_end_device_poll_timeout"},
 	} {
 		if v, err := ez.GetConfigurationValue(ctx, cfg.id); err == nil {
 			attrs = append(attrs, slog.Uint64(cfg.attr, uint64(v)))

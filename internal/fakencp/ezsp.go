@@ -70,6 +70,7 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 
 	case ezsp.IDNetworkInit:
 		n.mu.Lock()
+		n.stackStarted = true
 		st := ezsp.EmberNotJoined
 		up := false
 		if n.netStatus == ezsp.NetworkStatusJoined || n.hasStoredNetwork() {
@@ -117,6 +118,7 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 			return n.rsp(f, ezsp.IDFormNetwork, []byte{ezsp.EmberInvalidCall}), nil
 		}
 		n.mu.Lock()
+		n.stackStarted = true
 		if n.netStatus == ezsp.NetworkStatusJoined {
 			n.mu.Unlock()
 			return n.rsp(f, ezsp.IDFormNetwork, []byte{ezsp.EmberInvalidCall}), nil
@@ -138,6 +140,7 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 
 	case ezsp.IDLeaveNetwork:
 		n.mu.Lock()
+		n.stackStarted = false
 		joined := n.netStatus == ezsp.NetworkStatusJoined
 		n.netStatus = ezsp.NetworkStatusNoNetwork
 		n.nodeType = ezsp.NodeTypeUnknown
@@ -158,6 +161,9 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		n.hasSec = false
 		n.frameCtr = 0
 		n.keySeq = 0
+		n.stackStarted = false
+		n.config = make(map[byte]uint16)
+		n.values = make(map[byte][]byte)
 		// The RAM endpoint table intentionally survives a token wipe in this
 		// model (it is cleared by ASH RST in resetLink). Firmware varies
 		// here; ncp.Session tolerates either outcome after a reset (#6).
@@ -230,11 +236,17 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		if len(f.Params) < 2+nlen {
 			return n.rsp(f, ezsp.IDSetValue, []byte{0x01}), nil
 		}
+		val := append([]byte(nil), f.Params[2:2+nlen]...)
+		n.mu.Lock()
+		n.ensureConfigLocked()
+		n.values[id] = val
+		n.valueWrites = append(n.valueWrites, ValueWriteRecord{
+			ID: id, Value: val, Raw: append([]byte(nil), f.Params...),
+		})
 		if id == ezsp.ValueNWKFrameCounter && nlen >= 4 {
-			n.mu.Lock()
 			n.frameCtr = binary.LittleEndian.Uint32(f.Params[2:6])
-			n.mu.Unlock()
 		}
+		n.mu.Unlock()
 		return n.rsp(f, ezsp.IDSetValue, []byte{ezsp.EzspSuccess}), nil
 
 	case ezsp.IDGetValue:
@@ -249,6 +261,15 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 			binary.LittleEndian.PutUint32(val[:], fc)
 			p := []byte{ezsp.EzspSuccess, 4}
 			p = append(p, val[:]...)
+			return n.rsp(f, ezsp.IDGetValue, p), nil
+		}
+		n.mu.Lock()
+		n.ensureConfigLocked()
+		stored, ok := n.values[f.Params[0]]
+		n.mu.Unlock()
+		if ok {
+			p := []byte{ezsp.EzspSuccess, byte(len(stored))}
+			p = append(p, stored...)
 			return n.rsp(f, ezsp.IDGetValue, p), nil
 		}
 		return n.rsp(f, ezsp.IDGetValue, []byte{0x01, 0}), nil
@@ -358,11 +379,43 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		n.mu.Unlock()
 		return n.rsp(f, ezsp.IDClearTransientLinkKeys, nil), nil
 
-	case ezsp.IDSetConfigurationValue, ezsp.IDSetManufacturerCode:
+	case ezsp.IDSetConfigurationValue:
+		// Real NCPs reject stack config once NETWORK_UP (networkInit or
+		// formNetwork has run in this ASH session) with INVALID_CALL
+		// (0x38); accepted writes are stored for getConfigurationValue (#12).
+		if len(f.Params) < 3 {
+			return n.rsp(f, ezsp.IDSetConfigurationValue, []byte{ezsp.EzspErrorInvalidValue}), nil
+		}
+		id := f.Params[0]
+		value := binary.LittleEndian.Uint16(f.Params[1:3])
+		n.mu.Lock()
+		n.ensureConfigLocked()
+		status := ezsp.EzspSuccess
+		rejected := n.stackStarted ||
+			n.netStatus == ezsp.NetworkStatusJoined ||
+			n.netStatus == ezsp.NetworkStatusJoinedNoParent
+		if rejected {
+			status = ezsp.EzspErrorInvalidCall
+		} else {
+			n.config[id] = value
+		}
+		n.configWrites = append(n.configWrites, ConfigWriteRecord{
+			ID: id, Value: value, Status: status, Rejected: rejected,
+		})
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDSetConfigurationValue, []byte{status}), nil
+
+	case ezsp.IDSetManufacturerCode:
 		return n.rsp(f, f.ID, []byte{ezsp.EzspSuccess}), nil
 
 	case ezsp.IDGetConfigurationValue:
-		return n.rsp(f, ezsp.IDGetConfigurationValue, []byte{ezsp.EzspSuccess, 0x20, 0x00}), nil
+		if len(f.Params) < 1 {
+			return n.rsp(f, ezsp.IDGetConfigurationValue, []byte{ezsp.EzspErrorInvalidValue, 0, 0}), nil
+		}
+		n.mu.Lock()
+		v := n.effectiveConfigLocked(f.Params[0])
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDGetConfigurationValue, []byte{ezsp.EzspSuccess, byte(v), byte(v >> 8)}), nil
 
 	case ezsp.IDClearKeyTable:
 		return n.rsp(f, ezsp.IDClearKeyTable, []byte{ezsp.EmberSuccess}), nil

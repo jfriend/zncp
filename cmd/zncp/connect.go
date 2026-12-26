@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jfriend/zncp/ash"
@@ -23,6 +24,9 @@ func ncpOptions() ncp.Options {
 		},
 		DataDir: dataDir,
 		Source:  "zncp@" + buildVersion(),
+		// ConfigureStack runs inside Dial (before a Host exists), so
+		// hand it the default logger explicitly (#12).
+		Logger: slog.Default(),
 	}
 }
 
