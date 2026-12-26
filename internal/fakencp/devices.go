@@ -220,6 +220,13 @@ func (n *NCP) InjectChildJoin(cj ezsp.ChildJoin) error {
 	return n.injectCallback(ezsp.IDChildJoinHandler, p)
 }
 
+// InjectCallback pushes an arbitrary EZSP callback frame (e.g. an
+// unknown/native callback ID) on the active ASH link, for diagnostic
+// logging tests.
+func (n *NCP) InjectCallback(id uint16, params []byte) error {
+	return n.injectCallback(id, params)
+}
+
 func (n *NCP) injectCallback(id uint16, params []byte) error {
 	n.mu.Lock()
 	conn := n.active
