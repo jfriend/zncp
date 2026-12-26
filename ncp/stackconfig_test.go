@@ -213,6 +213,10 @@ func TestConfigureStackMinimumSkipsWhenCurrentAtLeastTarget(t *testing.T) {
 	buf.Reset()
 
 	fake.SeedConfigValue(ezsp.ConfigSourceRouteTableSize, 250)
+	// Open already wrote PACKET_BUFFER_COUNT=0xFF, which #14 now
+	// skips when already at target; seed it below target so this
+	// test can still assert it is written last when needed.
+	fake.SeedConfigValue(ezsp.ConfigPacketBufferCount, 32)
 	before := len(fake.SuccessfulConfigWrites())
 	if err := s.ConfigureStack(ctx); err != nil {
 		t.Fatal(err)
@@ -246,6 +250,110 @@ func TestConfigureStackMinimumSkipsWhenCurrentAtLeastTarget(t *testing.T) {
 	for _, want := range []string{"config_id=0x1a", "config_current=250", "outcome=skipped"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("minimum-skip log missing %q:\n%s", want, out)
+		}
+	}
+}
+
+// PACKET_BUFFER_COUNT (0x01, #14): when the current value already
+// equals the target 0xFF (as on EZSP v13 boot readback), ConfigureStack
+// must read it via getConfigurationValue and skip setConfigurationValue
+// entirely (no write attempt, logged outcome=skipped) instead of
+// provoking the firmware's spurious WARN (status 0x37). When current
+// differs from 0xFF the write is still issued, and still last.
+func TestConfigureStackSkipsPacketBufferCountWhenAlreadyTarget(t *testing.T) {
+	ctx := endpointTestCtx(t)
+	fake := &fakencp.NCP{ProtocolVersion: 13}
+	buf := &lockedBuffer{}
+	opt := testOpt(t.TempDir())
+	opt.Logger = newInfoLogger(buf)
+	s, err := ncp.Open(ctx, fake.Pipe(), opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Already at target: no setConfigurationValue for 0x01 at all.
+	buf.Reset()
+	fake.SeedConfigValue(ezsp.ConfigPacketBufferCount, 0xFF)
+	beforeSuccess := len(fake.SuccessfulConfigWrites())
+	beforeAll := len(fake.ConfigWrites())
+	callsBefore := len(fake.Calls())
+	if err := s.ConfigureStack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	segment := fake.SuccessfulConfigWrites()[beforeSuccess:]
+	if len(segment) == 0 {
+		t.Fatal("ConfigureStack segment empty, want unconditional entries rewritten")
+	}
+	for _, w := range segment {
+		if w.ID == ezsp.ConfigPacketBufferCount {
+			t.Fatalf("PACKET_BUFFER_COUNT written despite current == 0xFF: %+v", segment)
+		}
+	}
+	for _, w := range fake.ConfigWrites()[beforeAll:] {
+		if w.ID == ezsp.ConfigPacketBufferCount {
+			t.Fatalf("PACKET_BUFFER_COUNT write attempted despite current == 0xFF: %+v", w)
+		}
+	}
+	// The skip must come from a getConfigurationValue readback.
+	foundGet := false
+	for _, id := range fake.Calls()[callsBefore:] {
+		foundGet = foundGet || id == ezsp.IDGetConfigurationValue
+	}
+	if !foundGet {
+		t.Fatalf("no getConfigurationValue calls in %v", fake.Calls()[callsBefore:])
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"config_id=0x01",
+		"config_name=config_packet_buffer_count",
+		"config_value=255",
+		"config_current=255",
+		"outcome=skipped",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("packet-buffer skip log missing %q:\n%s", want, out)
+		}
+	}
+	if got := fake.ConfigValue(ezsp.ConfigPacketBufferCount); got != 0xFF {
+		t.Fatalf("packet buffer count = %d, want seeded 0xFF untouched", got)
+	}
+
+	// Below target: the write is issued, exactly once, and last.
+	buf.Reset()
+	fake.SeedConfigValue(ezsp.ConfigPacketBufferCount, 32)
+	beforeSuccess = len(fake.SuccessfulConfigWrites())
+	if err := s.ConfigureStack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	segment = fake.SuccessfulConfigWrites()[beforeSuccess:]
+	if len(segment) == 0 {
+		t.Fatal("ConfigureStack segment empty, want packet buffer write last")
+	}
+	packetWrites := 0
+	for _, w := range segment {
+		if w.ID == ezsp.ConfigPacketBufferCount {
+			packetWrites++
+		}
+	}
+	if packetWrites != 1 {
+		t.Fatalf("PACKET_BUFFER_COUNT writes = %d in %+v, want exactly 1", packetWrites, segment)
+	}
+	if last := segment[len(segment)-1]; last.ID != ezsp.ConfigPacketBufferCount || last.Value != 0xFF {
+		t.Fatalf("last write in explicit ConfigureStack = %+v, want PACKET_BUFFER_COUNT=0xFF last", last)
+	}
+	if got := fake.ConfigValue(ezsp.ConfigPacketBufferCount); got != 0xFF {
+		t.Fatalf("packet buffer count = %d, want 0xFF after write", got)
+	}
+	out = buf.String()
+	for _, want := range []string{
+		"config_id=0x01",
+		"config_name=config_packet_buffer_count",
+		"config_value=255",
+		"outcome=set",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("packet-buffer set log missing %q:\n%s", want, out)
 		}
 	}
 }

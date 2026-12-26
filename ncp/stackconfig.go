@@ -10,13 +10,15 @@ import (
 
 // stackConfigEntry is one row of the pre-network stack configuration
 // table. minimum entries are only written when the NCP's current value
-// (read via getConfigurationValue) is below value; all other entries
-// are set unconditionally.
+// (read via getConfigurationValue) is below value; skipIfEqual entries
+// are only written when the current value differs from value; all
+// other entries are set unconditionally.
 type stackConfigEntry struct {
-	id      byte
-	name    string
-	value   uint16
-	minimum bool
+	id          byte
+	name        string
+	value       uint16
+	minimum     bool
+	skipIfEqual bool
 }
 
 // preNetworkStackConfig is the bellows EZSP v13 DEFAULT_CONFIG_NEW table
@@ -46,7 +48,11 @@ var preNetworkStackConfig = []stackConfigEntry{
 	{id: ezsp.ConfigApplicationZDOFlags, name: "config_application_zdo_flags", value: 0x03},
 	{id: ezsp.ConfigMaxHops, name: "config_max_hops", value: 30},
 	{id: ezsp.ConfigTransientKeyTimeoutS, name: "config_transient_key_timeout_s", value: 300},
-	{id: ezsp.ConfigPacketBufferCount, name: "config_packet_buffer_count", value: 0xFF},
+	// skipIfEqual (#14): on real EZSP v13 firmware the boot readback
+	// already reports 0xFF, and an unconditional setConfigurationValue
+	// then logs a spurious WARN (status 0x37). Skip the write only
+	// when current == target; it stays last when a write is needed.
+	{id: ezsp.ConfigPacketBufferCount, name: "config_packet_buffer_count", value: 0xFF, skipIfEqual: true},
 }
 
 // forceTxAfterFailedCcaAttempts is the setValue payload written after
@@ -70,9 +76,10 @@ func (s *Session) logger() *slog.Logger {
 // devices ignore (#12).
 //
 // Every call re-applies the table (minimum entries whose current value
-// already meets the target are logged and skipped), so calling it
-// explicitly after the stack is up fails loudly. Internal callers use
-// ensureStackConfigured, which applies it once per ASH session.
+// already meets the target, and skipIfEqual entries whose current
+// value already equals the target, are logged and skipped), so calling
+// it explicitly after the stack is up fails loudly. Internal callers
+// use ensureStackConfigured, which applies it once per ASH session.
 func (s *Session) ConfigureStack(ctx context.Context) error {
 	s.stackCfgMu.Lock()
 	defer s.stackCfgMu.Unlock()
@@ -128,9 +135,9 @@ func (s *Session) configureStackLocked(ctx context.Context) error {
 				return err
 			}
 		}
-		if e.minimum {
+		if e.minimum || e.skipIfEqual {
 			cur, err := ez.GetConfigurationValue(ctx, e.id)
-			if err == nil && cur >= e.value {
+			if err == nil && ((e.minimum && cur >= e.value) || (e.skipIfEqual && cur == e.value)) {
 				log.LogAttrs(ctx, slog.LevelInfo, "ezsp stack config skipped",
 					slog.String("config_id", fmt.Sprintf("0x%02x", e.id)),
 					slog.String("config_name", e.name),
