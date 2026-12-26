@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/jfriend/zncp/converter"
 	"github.com/jfriend/zncp/device"
@@ -20,7 +21,9 @@ func openHost(ctx context.Context, cmd *cobra.Command) (*ncp.Host, error) {
 		_ = s.Close()
 		return nil, err
 	}
-	h, err := ncp.StartHost(ctx, s, cat, converter.DefaultRegistry())
+	// Pass slog.Default explicitly so the startup summary and other
+	// INFO diagnostics land on stderr (journalctl under systemd) (#10).
+	h, err := ncp.StartHostWithOptions(ctx, s, cat, converter.DefaultRegistry(), ncp.HostOptions{Logger: slog.Default()})
 	if err != nil {
 		_ = s.Close()
 		return nil, err

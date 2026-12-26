@@ -260,8 +260,9 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		n.mu.Lock()
 		n.permit = f.Params[0]
 		n.permitHistory = append(n.permitHistory, f.Params[0])
+		st := n.permitStatus
 		n.mu.Unlock()
-		return n.rsp(f, ezsp.IDPermitJoining, []byte{ezsp.EmberSuccess}), nil
+		return n.rsp(f, ezsp.IDPermitJoining, []byte{st}), nil
 
 	case ezsp.IDAddEndpoint:
 		// UG100: endpoints can be added after reset but not once the stack

@@ -62,6 +62,7 @@ type NCP struct {
 	permitHistory   []byte
 	setPolicyStatus byte   // injected setPolicy failure (0 = success)
 	transientStatus uint32 // injected transient-key failure (0 = success)
+	permitStatus    byte   // injected permitJoining failure (0 = success)
 }
 
 // PolicyRecord is one setPolicy call seen by the fake NCP.
@@ -95,6 +96,14 @@ func (n *NCP) SetSetPolicyStatus(st byte) {
 func (n *NCP) SetTransientKeyStatus(st uint32) {
 	n.mu.Lock()
 	n.transientStatus = st
+	n.mu.Unlock()
+}
+
+// SetPermitJoiningStatus makes subsequent permitJoining calls fail with
+// this EmberStatus byte (0 = success).
+func (n *NCP) SetPermitJoiningStatus(st byte) {
+	n.mu.Lock()
+	n.permitStatus = st
 	n.mu.Unlock()
 }
 

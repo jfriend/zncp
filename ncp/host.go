@@ -79,16 +79,43 @@ type Host struct {
 
 	loggerMu sync.RWMutex
 	logger   *slog.Logger
+
+	joinMu    sync.Mutex
+	joinOpen  bool
+	joinUntil time.Time // zero while joinOpen means indefinite (duration 255)
+}
+
+// HostOptions configures StartHostWithOptions. The zero value is valid.
+type HostOptions struct {
+	// Logger receives the host's INFO diagnostics: the startup summary,
+	// PermitJoin steps, and EZSP callback frames during pairing (#10).
+	// Pass the caller's logger (for example the circrm service logger in
+	// plugins/zncp) so these lines reach journalctl. When Logger is nil
+	// the host uses slog.Default(): Go's default handler writes INFO to
+	// stderr, so INFO is not discarded unless the embedding process
+	// replaced slog.Default with a handler whose level is above INFO —
+	// in that case pass an explicit Logger.
+	Logger *slog.Logger
 }
 
 // SetLogger sets the host logger used for info-level diagnostics such as
 // trustCenterJoinHandler decisions. A nil logger (or never calling
 // SetLogger) falls back to slog.Default(), whose output reaches
-// journalctl when the process runs under systemd.
+// journalctl when the process runs under systemd. Prefer
+// HostOptions.Logger via StartHostWithOptions when the logger must also
+// receive the startup summary, which is emitted before StartHost
+// returns; SetLogger remains for changing the logger after startup.
+// It is safe for concurrent use.
 func (h *Host) SetLogger(l *slog.Logger) {
 	h.loggerMu.Lock()
 	h.logger = l
 	h.loggerMu.Unlock()
+}
+
+// Logger returns the effective host logger: the one set via
+// HostOptions.Logger or SetLogger, or slog.Default() when none was set.
+func (h *Host) Logger() *slog.Logger {
+	return h.log()
 }
 
 func (h *Host) log() *slog.Logger {
@@ -131,6 +158,14 @@ func (h *Host) clock() (time.Time, *time.Location) {
 // second addEndpoint would be rejected with EzspStatus 0x38 once NETWORK_UP,
 // and 0x38 is never ignored for an endpoint this session did not register (#6).
 func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *converter.Registry) (*Host, error) {
+	return StartHostWithOptions(ctx, s, cat, reg, HostOptions{})
+}
+
+// StartHostWithOptions is StartHost with options. opts.Logger, when set,
+// receives the startup summary logged before this function returns, so
+// embedders should pass their logger here rather than calling
+// Host.SetLogger afterwards (#10).
+func StartHostWithOptions(ctx context.Context, s *Session, cat *device.Catalog, reg *converter.Registry, opts HostOptions) (*Host, error) {
 	if reg == nil {
 		reg = converter.DefaultRegistry()
 	}
@@ -143,6 +178,7 @@ func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *conver
 		events:       make(chan Event, 128),
 		readHandlers: make(map[uint16]ClusterReadHandler),
 		iasZoneTypes: make(map[ezsp.EUI64]uint16),
+		logger:       opts.Logger,
 	}
 	h.ZDO = &zdo.Client{T: h}
 	h.ZCL = &zcl.Client{T: h}
@@ -160,6 +196,7 @@ func StartHost(ctx context.Context, s *Session, cat *device.Catalog, reg *conver
 	}
 	h.coordEUI = eui
 	h.hasCoord = true
+	h.logStartupSummary(ctx)
 
 	pctx, cancel := context.WithCancel(context.Background())
 	h.cancel = cancel
@@ -194,6 +231,65 @@ func (h *Host) configureStack(ctx context.Context) error {
 	// added again; when the network was brought up bypassing the session,
 	// the resulting 0x38 propagates instead of being blanket-ignored.
 	return h.S.ensureLocalEndpoint(ctx)
+}
+
+// logStartupSummary emits the one-line INFO startup diagnostic (#10):
+// negotiated EZSP version, coordinator EUI64, and — once the NCP reports
+// a network — channel, PAN ID, extended PAN ID, radio TX power, and the
+// stack config values readable via getConfigurationValue. It doubles as
+// a liveness check that the host logger reaches journalctl. Reads are
+// best-effort: a failed Info/config read is noted or skipped rather
+// than failing StartHost, which has already succeeded at this point.
+func (h *Host) logStartupSummary(ctx context.Context) {
+	ez := h.S.EZSP()
+	ver := ez.Version()
+	attrs := []slog.Attr{
+		slog.Uint64("ezsp_protocol_version", uint64(ver.Protocol)),
+		slog.Uint64("ezsp_stack_type", uint64(ver.StackType)),
+		slog.String("ezsp_stack_version", fmt.Sprintf("0x%04x", ver.StackVersion)),
+		slog.String("coordinator_eui64", h.coordEUI.String()),
+	}
+	inf, err := h.S.Info(ctx)
+	if err != nil {
+		attrs = append(attrs, slog.String("info_error", err.Error()))
+		h.log().LogAttrs(ctx, slog.LevelInfo, "zncp coordinator startup", attrs...)
+		return
+	}
+	attrs = append(attrs,
+		slog.Uint64("node_id", uint64(inf.NodeID)),
+		slog.String("network_status", ezsp.NetworkStatusName(inf.NetworkStatus)),
+		slog.Bool("has_network", inf.HasNetwork),
+	)
+	if inf.HasNetwork {
+		attrs = append(attrs,
+			slog.String("node_type", ezsp.NodeTypeName(inf.NodeType)),
+			slog.Uint64("channel", uint64(inf.Parameters.RadioChannel)),
+			slog.String("pan_id", fmt.Sprintf("0x%04x", inf.Parameters.PANID)),
+			slog.String("extended_pan_id", inf.Parameters.ExtendedPANID.Hex()),
+			// EmberNetworkParameters.radioTxPower is a signed dBm value
+			// encoded in one byte (negative dBm reads back above 0x7f).
+			slog.Int64("radio_tx_power_dbm", int64(int8(inf.Parameters.RadioTxPower))),
+			slog.Uint64("nwk_update_id", uint64(inf.Parameters.NWKUpdateID)),
+			slog.String("channel_mask", fmt.Sprintf("0x%08x", inf.Parameters.Channels)),
+		)
+	}
+	for _, cfg := range []struct {
+		id   byte
+		attr string
+	}{
+		{ezsp.ConfigPacketBufferCount, "config_packet_buffer_count"},
+		{ezsp.ConfigAPSUnicastTableSize, "config_aps_unicast_table_size"},
+		{ezsp.ConfigBindingTableSize, "config_binding_table_size"},
+		{ezsp.ConfigTCAddressCacheSize, "config_tc_address_cache_size"},
+		{ezsp.ConfigSourceRouteTableSize, "config_source_route_table_size"},
+		{ezsp.ConfigEndDeviceBindingTimeout, "config_end_device_binding_timeout"},
+		{ezsp.ConfigKeyTableSize, "config_key_table_size"},
+	} {
+		if v, err := ez.GetConfigurationValue(ctx, cfg.id); err == nil {
+			attrs = append(attrs, slog.Uint64(cfg.attr, uint64(v)))
+		}
+	}
+	h.log().LogAttrs(ctx, slog.LevelInfo, "zncp coordinator startup", attrs...)
 }
 
 // localHAEndpointClusters returns the in/out cluster lists for the local
@@ -287,7 +383,99 @@ func (h *Host) pump(ctx context.Context) {
 	}
 }
 
+// setPairingWindow records the permit-join window used to gate verbose
+// EZSP callback logging (#10). seconds == 0 closes the window; 255 is
+// the EZSP "indefinite" duration and stays open until closed.
+func (h *Host) setPairingWindow(seconds byte) {
+	h.joinMu.Lock()
+	defer h.joinMu.Unlock()
+	if seconds == 0 {
+		h.joinOpen = false
+		h.joinUntil = time.Time{}
+		return
+	}
+	h.joinOpen = true
+	if seconds == 255 {
+		h.joinUntil = time.Time{}
+		return
+	}
+	h.joinUntil = time.Now().Add(time.Duration(seconds) * time.Second)
+}
+
+// pairingActive reports whether a permit-join window opened by this host
+// is currently in effect.
+func (h *Host) pairingActive() bool {
+	h.joinMu.Lock()
+	defer h.joinMu.Unlock()
+	if !h.joinOpen {
+		return false
+	}
+	return h.joinUntil.IsZero() || time.Now().Before(h.joinUntil)
+}
+
+// joinRelatedCallback reports whether a callback is worth an INFO line
+// even outside a permit-join window: child/trust-center joins, stack
+// status transitions (rare), and incomingMessageHandler frames carrying
+// a ZDO Device_annce (cluster 0x0013). Everything else is logged only
+// while pairing is open, keeping normal operation free of per-packet
+// spam (#10).
+func joinRelatedCallback(f ezsp.Frame) bool {
+	switch f.ID {
+	case ezsp.IDChildJoinHandler, ezsp.IDTrustCenterJoinHandler, ezsp.IDStackStatusHandler:
+		return true
+	case ezsp.IDIncomingMessageHandler:
+		msg, err := ezsp.DecodeIncomingMessage(f.Params)
+		return err == nil && msg.APS.ProfileID == ezsp.ProfileZDO &&
+			msg.APS.ClusterID == zdo.ClusterDeviceAnnce
+	}
+	return false
+}
+
+// logCallbackFrame emits the INFO "ezsp callback" diagnostic for frames
+// arriving during a permit-join window, plus join-related callbacks at
+// any time (#10). The frame ID is always logged in hex with its name
+// where FrameName knows it, so undecoded callbacks (route-record, key
+// establishment, …) still show whether a joining device reached the
+// coordinator at all.
+func (h *Host) logCallbackFrame(f ezsp.Frame) {
+	pairing := h.pairingActive()
+	if !pairing && !joinRelatedCallback(f) {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("frame_id", fmt.Sprintf("0x%04x", f.ID)),
+		slog.String("frame_name", ezsp.FrameName(f.ID)),
+		slog.Int("params_len", len(f.Params)),
+		slog.Bool("pairing_active", pairing),
+	}
+	switch f.ID {
+	case ezsp.IDIncomingMessageHandler:
+		if msg, err := ezsp.DecodeIncomingMessage(f.Params); err == nil {
+			attrs = append(attrs,
+				slog.String("aps_profile_id", fmt.Sprintf("0x%04x", msg.APS.ProfileID)),
+				slog.String("aps_cluster_id", fmt.Sprintf("0x%04x", msg.APS.ClusterID)),
+				slog.String("sender_nwk", fmt.Sprintf("0x%04x", msg.Sender)),
+				slog.Int("contents_len", len(msg.Contents)),
+			)
+		}
+	case ezsp.IDChildJoinHandler:
+		if cj, err := ezsp.DecodeChildJoin(f.Params); err == nil {
+			attrs = append(attrs,
+				slog.String("eui64", cj.EUI64.String()),
+				slog.String("child_id", fmt.Sprintf("0x%04x", cj.ChildID)),
+				slog.Bool("joining", cj.Joining),
+			)
+		}
+	case ezsp.IDStackStatusHandler:
+		if len(f.Params) > 0 {
+			attrs = append(attrs, slog.String("status", fmt.Sprintf("0x%02x", f.Params[0])))
+		}
+	}
+	h.log().LogAttrs(context.Background(), slog.LevelInfo, "ezsp callback", attrs...)
+}
+
 func (h *Host) handleFrame(ctx context.Context, f ezsp.Frame) {
+	h.logCallbackFrame(f)
 	switch f.ID {
 	case ezsp.IDStackStatusHandler:
 		st := byte(0)
@@ -561,25 +749,62 @@ func (h *Host) Bind(ctx context.Context, src ezsp.EUI64, srcEP byte, cluster uin
 // network key sent with that key; without it Z3 devices associate and
 // immediately leave (#8). Closing the window (seconds == 0) disables
 // joining and clears transient keys.
+//
+// Each step is logged at INFO (WARN with the error/status on failure):
+// the request duration, importTransientKey/clearTransientLinkKeys,
+// permitJoining, and the MgmtPermitJoining broadcast (#10). While a
+// window opened here is active, incoming EZSP callbacks are also logged
+// at INFO (see logCallbackFrame).
 func (h *Host) PermitJoin(ctx context.Context, seconds byte) error {
 	ez := h.S.EZSP()
+	log := h.log()
+	log.Info("permitJoin", slog.Uint64("duration_seconds", uint64(seconds)))
+	stepOK := func(step string) {
+		log.Info("permitJoin step",
+			slog.String("step", step),
+			slog.Uint64("duration_seconds", uint64(seconds)),
+			slog.String("outcome", "ok"))
+	}
+	stepFailed := func(step string, err error) {
+		attrs := []slog.Attr{
+			slog.String("step", step),
+			slog.Uint64("duration_seconds", uint64(seconds)),
+			slog.String("error", err.Error()),
+		}
+		if code, ok := ezsp.StatusCode(err); ok {
+			attrs = append(attrs, slog.String("status_code", fmt.Sprintf("0x%02x", code)))
+		}
+		log.LogAttrs(ctx, slog.LevelWarn, "permitJoin step failed", attrs...)
+	}
 	if seconds > 0 {
 		if err := ez.AddTransientLinkKey(ctx, ezsp.WildcardEUI64, ezsp.ZigBeeAlliance09); err != nil {
+			stepFailed("importTransientKey", err)
 			return fmt.Errorf("ncp: install transient link key: %w", err)
 		}
+		stepOK("importTransientKey")
 		if err := ez.PermitJoining(ctx, seconds); err != nil {
+			stepFailed("permitJoining", err)
 			return err
 		}
+		stepOK("permitJoining")
+		h.setPairingWindow(seconds)
 	} else {
 		if err := ez.PermitJoining(ctx, 0); err != nil {
+			stepFailed("permitJoining", err)
 			return err
 		}
+		stepOK("permitJoining")
+		h.setPairingWindow(0)
 		if err := ez.ClearTransientLinkKeys(ctx); err != nil {
+			stepFailed("clearTransientLinkKeys", err)
 			return fmt.Errorf("ncp: clear transient link keys: %w", err)
 		}
+		stepOK("clearTransientLinkKeys")
 	}
 	if err := h.ZDO.MgmtPermitJoining(ctx, seconds, true); err != nil {
-		h.log().Warn("MgmtPermitJoining broadcast failed", "error", err, "seconds", seconds)
+		stepFailed("mgmtPermitJoining", err)
+	} else {
+		stepOK("mgmtPermitJoining")
 	}
 	h.emit(Event{Kind: EventInfo, Message: fmt.Sprintf("permit-join %d s", seconds)})
 	return nil
