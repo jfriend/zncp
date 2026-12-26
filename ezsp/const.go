@@ -97,6 +97,10 @@ const SecFormZ3 uint16 = SecTrustCenterGlobalLinkKey | SecHavePreconfiguredKey |
 const (
 	ValueNWKFrameCounter byte = 0x23
 	ValueAPSFrameCounter byte = 0x24
+	// ValueForceTxAfterFailedCcaAttempts is written via setValue
+	// (0x00AB), not setConfigurationValue, with a uint8 payload (#12).
+	ValueForceTxAfterFailedCcaAttempts byte = 0x3A
+	ValueForceTXAfterFailedCCAAttempts      = ValueForceTxAfterFailedCcaAttempts
 )
 
 // Security manager core key types (sl_zb_sec_man_key_type_t).

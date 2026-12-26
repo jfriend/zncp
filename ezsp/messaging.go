@@ -31,15 +31,43 @@ const (
 	IDImportTransientKey     uint16 = 0x0111
 )
 
-// EzspConfigId subset.
+// EzspConfigId values (UG100/bellows EzspConfigId). Several IDs were
+// previously mislabeled in zncp (#12): 0x12 is the indirect transmission
+// timeout, not the binding table (0x04), and 0x1C is the fragment window
+// size, not an end-device bind timeout (0x21). 0x03 is the APS unicast
+// message count, not a table size.
 const (
-	ConfigPacketBufferCount       byte = 0x01
-	ConfigAPSUnicastTableSize     byte = 0x03
-	ConfigSourceRouteTableSize    byte = 0x1A
-	ConfigKeyTableSize            byte = 0x1E
-	ConfigTCAddressCacheSize      byte = 0x19
-	ConfigEndDeviceBindingTimeout byte = 0x1C
-	ConfigBindingTableSize        byte = 0x12
+	ConfigPacketBufferCount                  byte = 0x01
+	ConfigPacketBufferHeapSize                    = ConfigPacketBufferCount // herdsman alias
+	ConfigAPSUnicastMessageCount             byte = 0x03
+	ConfigBindingTableSize                   byte = 0x04
+	ConfigAddressTableSize                   byte = 0x05
+	ConfigMulticastTableSize                 byte = 0x06
+	ConfigStackProfile                       byte = 0x0C
+	ConfigSecurityLevel                      byte = 0x0D
+	ConfigMaxHops                            byte = 0x10
+	ConfigMaxEndDeviceChildren               byte = 0x11
+	ConfigIndirectTransmissionTimeout        byte = 0x12
+	ConfigEndDevicePollTimeout               byte = 0x13
+	ConfigTrustCenterAddressCacheSize        byte = 0x19
+	ConfigTCAddressCacheSize                      = ConfigTrustCenterAddressCacheSize
+	ConfigSourceRouteTableSize               byte = 0x1A
+	ConfigFragmentWindowSize                 byte = 0x1C
+	ConfigKeyTableSize                       byte = 0x1E
+	ConfigEndDeviceBindTimeout               byte = 0x21
+	ConfigPANIDConflictReportThreshold       byte = 0x22
+	ConfigPanIDConflictReportThreshold            = ConfigPANIDConflictReportThreshold
+	ConfigApplicationZDOFlags                byte = 0x2A
+	ConfigSupportedNetworks                  byte = 0x2D
+	ConfigTransientKeyTimeoutS               byte = 0x36
+	ConfigTCRejoinsUsingWellKnownKeyTimeoutS byte = 0x38
+)
+
+// Stack profile and security level values written by the pre-network
+// stack configuration (#12): Zigbee Pro with Zigbee 3.0 security.
+const (
+	StackProfileZigbeePro byte = 2
+	SecurityLevelZ3       byte = 5
 )
 
 // EzspPolicyId subset (UG100 Table 3.1 / UG600 §3.1).

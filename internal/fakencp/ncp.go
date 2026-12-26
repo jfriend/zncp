@@ -63,6 +63,119 @@ type NCP struct {
 	setPolicyStatus byte   // injected setPolicy failure (0 = success)
 	transientStatus uint32 // injected transient-key failure (0 = success)
 	permitStatus    byte   // injected permitJoining failure (0 = success)
+
+	// StackStarted is set once networkInit or formNetwork has run in
+	// this ASH session; setConfigurationValue is then rejected with
+	// INVALID_CALL (0x38), as on a real NCP once NETWORK_UP (#12).
+	// config/values hold RAM config/value state (reset by ASH RST and
+	// tokenFactoryReset); configWrites/valueWrites are append-only
+	// histories across sessions, like calls.
+	stackStarted bool
+	config       map[byte]uint16
+	values       map[byte][]byte
+	configWrites []ConfigWriteRecord
+	valueWrites  []ValueWriteRecord
+}
+
+// ConfigWriteRecord is one setConfigurationValue attempt seen by the
+// fake NCP, including attempts rejected with INVALID_CALL (0x38) after
+// networkInit/formNetwork ran (Status 0x38, Rejected true).
+type ConfigWriteRecord struct {
+	ID       byte
+	Value    uint16
+	Status   byte
+	Rejected bool
+}
+
+// ValueWriteRecord is one setValue call seen by the fake NCP.
+type ValueWriteRecord struct {
+	ID    byte
+	Value []byte
+	Raw   []byte // full params: valueId + length + payload
+}
+
+// ConfigWrites returns copies of setConfigurationValue attempts so far.
+func (n *NCP) ConfigWrites() []ConfigWriteRecord {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]ConfigWriteRecord(nil), n.configWrites...)
+}
+
+// SuccessfulConfigWrites returns config writes the fake accepted.
+func (n *NCP) SuccessfulConfigWrites() []ConfigWriteRecord {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []ConfigWriteRecord
+	for _, w := range n.configWrites {
+		if !w.Rejected {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// ValueWrites returns copies of setValue calls so far.
+func (n *NCP) ValueWrites() []ValueWriteRecord {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]ValueWriteRecord, len(n.valueWrites))
+	for i, w := range n.valueWrites {
+		out[i] = ValueWriteRecord{ID: w.ID, Value: append([]byte(nil), w.Value...), Raw: append([]byte(nil), w.Raw...)}
+	}
+	return out
+}
+
+// ConfigValue returns the fake's effective current value for a config
+// id: the last accepted setConfigurationValue, a seeded value, or the
+// fake's RAM default (see effectiveConfigLocked).
+func (n *NCP) ConfigValue(id byte) uint16 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.effectiveConfigLocked(id)
+}
+
+// SeedConfigValue sets a config id's current value directly, bypassing
+// the NETWORK_UP rejection, so tests can model a firmware default at
+// or above a minimum target before ConfigureStack runs.
+func (n *NCP) SeedConfigValue(id byte, value uint16) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.ensureConfigLocked()
+	n.config[id] = value
+}
+
+// StackStarted reports whether networkInit/formNetwork has run in the
+// current ASH session (cleared by ASH RST, leave, and token reset).
+func (n *NCP) StackStarted() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stackStarted
+}
+
+func (n *NCP) ensureConfigLocked() {
+	if n.config == nil {
+		n.config = make(map[byte]uint16)
+	}
+	if n.values == nil {
+		n.values = make(map[byte][]byte)
+	}
+}
+
+// effectiveConfigLocked models RAM config defaults after ASH RST: the
+// Silicon Labs SDK defaults named in #12 (stack profile 0, security
+// level 0, trust-center address cache 0); every other id keeps the
+// fake's historical default of 32 until written.
+func (n *NCP) effectiveConfigLocked(id byte) uint16 {
+	n.ensureConfigLocked()
+	if v, ok := n.config[id]; ok {
+		return v
+	}
+	switch id {
+	case ezsp.ConfigStackProfile, ezsp.ConfigSecurityLevel, ezsp.ConfigTrustCenterAddressCacheSize:
+		return 0
+	default:
+		return 32
+	}
 }
 
 // PolicyRecord is one setPolicy call seen by the fake NCP.
@@ -240,7 +353,12 @@ func (n *NCP) resetLink() {
 	// ASH RST reboots the stack; tokens (keys/params) remain, the PAN is not up
 	// until networkInit — matching a real Ember NCP. The RAM endpoint table
 	// does not survive the reboot, so a new session must re-register.
+	// RAM stack config/values likewise revert to SDK defaults (#12);
+	// the write histories survive, like the calls log.
 	n.endpoint = false
+	n.stackStarted = false
+	n.config = make(map[byte]uint16)
+	n.values = make(map[byte][]byte)
 	if n.params.RadioChannel != 0 && n.nwkKey != [16]byte{} {
 		n.netStatus = ezsp.NetworkStatusNoNetwork
 	}

@@ -128,12 +128,30 @@ func TestStartupSummaryLogging(t *testing.T) {
 		"node_type=coordinator",
 		"network_status=JOINED",
 		"has_network=true",
-		// Fake NCP answers every getConfigurationValue with 32.
-		"config_packet_buffer_count=32",
+		// ConfigureStack ran in Open: packet buffers allocated last
+		// (0xFF), profile/security set, minimums already >= target in
+		// the fake (32) left alone, the rest show the stored writes.
+		"config_packet_buffer_count=255",
 		"config_key_table_size=32",
+		"config_stack_profile=2",
+		"config_security_level=5",
+		"config_max_end_device_children=32",
+		"config_end_device_poll_timeout=8",
+		"config_address_table_size=32",
+		"config_aps_unicast_message_count=32",
+		"config_indirect_transmission_timeout_ms=7680",
+		"config_fragment_window_size=32",
+		"config_tc_address_cache_size=2",
+		"config_source_route_table_size=200",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("startup log missing %q:\n%s", want, out)
+		}
+	}
+	// Mislabeled fields from before #12 must not reappear.
+	for _, stale := range []string{"config_end_device_binding_timeout", "config_aps_unicast_table_size"} {
+		if strings.Contains(out, stale) {
+			t.Fatalf("startup log still contains mislabeled %q:\n%s", stale, out)
 		}
 	}
 }

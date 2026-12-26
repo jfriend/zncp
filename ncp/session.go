@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"strconv"
 	"sync"
@@ -21,6 +22,10 @@ type Options struct {
 	DataDir string
 	Dialer  *net.Dialer
 	Source  string // backup metadata.source, e.g. zncp@dev
+	// Logger receives the pre-network stack configuration logs
+	// (ConfigureStack runs inside Open/Dial, before a Host exists).
+	// Nil falls back to slog.Default() at the time of the call.
+	Logger *slog.Logger
 }
 
 func (o Options) withDefaults() Options {
@@ -51,6 +56,13 @@ type Session struct {
 	epMu               sync.Mutex
 	endpointRegistered bool
 	endpointEver       bool
+
+	// stackConfigured records that ConfigureStack has been applied in
+	// this ASH session. ASH RST in the next Open creates a fresh
+	// Session, so it starts false again; FactoryReset clears it so
+	// Restore/FormNetwork re-apply the table after a token wipe (#12).
+	stackCfgMu      sync.Mutex
+	stackConfigured bool
 }
 
 func (s *Session) EZSP() *ezsp.Conn { return s.ez }
@@ -64,13 +76,21 @@ func (s *Session) Close() error {
 }
 
 // Open wraps an already-connected transport (tests, UART later).
+// ezsp.Open performs ASH RST and version negotiation; ConfigureStack
+// then runs immediately, before any addEndpoint/networkInit/
+// formNetwork/restore can bring the stack to NETWORK_UP (#12).
 func Open(ctx context.Context, rw io.ReadWriteCloser, opt Options) (*Session, error) {
 	opt = opt.withDefaults()
 	c, err := ezsp.Open(ctx, rw, opt.Ezsp)
 	if err != nil {
 		return nil, err
 	}
-	return &Session{ez: c, rw: rw, opt: opt, Dir: Dir{Path: opt.DataDir}}, nil
+	s := &Session{ez: c, rw: rw, opt: opt, Dir: Dir{Path: opt.DataDir}}
+	if err := s.ensureStackConfigured(ctx); err != nil {
+		_ = s.Close()
+		return nil, err
+	}
+	return s, nil
 }
 
 // Dial opens TCP host:port and performs ASH/EZSP handshake.
@@ -135,9 +155,15 @@ func (s *Session) Info(ctx context.Context) (Info, error) {
 }
 
 // ResumeNetwork calls networkInit so a stored PAN comes back up after ASH reset.
-// The local HA endpoint is registered first, while the stack is still down:
-// once NETWORK_UP, the NCP rejects addEndpoint with EzspStatus 0x38 (#6).
+// The pre-network stack configuration is ensured first, before the
+// already-joined early return below, so it is never skipped on a fresh
+// session (#12). The local HA endpoint is registered next, while the
+// stack is still down: once NETWORK_UP, the NCP rejects addEndpoint
+// with EzspStatus 0x38 (#6).
 func (s *Session) ResumeNetwork(ctx context.Context) (byte, error) {
+	if err := s.ensureStackConfigured(ctx); err != nil {
+		return 0, err
+	}
 	st, err := s.ez.NetworkState(ctx)
 	if err != nil {
 		return 0, err
@@ -291,6 +317,9 @@ func (s *Session) FormNetwork(ctx context.Context, o FormOpts) error {
 	if err != nil {
 		return err
 	}
+	if err := s.ensureStackConfigured(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureLocalEndpoint(ctx); err != nil {
 		return err
 	}
@@ -321,6 +350,11 @@ func (s *Session) FormNetwork(ctx context.Context, o FormOpts) error {
 // forming, while the stack is still down (#6).
 func (s *Session) Restore(ctx context.Context, snap backup.Snapshot) error {
 	if err := s.FactoryReset(ctx); err != nil {
+		return err
+	}
+	// FactoryReset clears stackConfigured, so the table is re-applied
+	// here — after the token wipe, before any endpoint/form call (#12).
+	if err := s.ensureStackConfigured(ctx); err != nil {
 		return err
 	}
 	if snap.FrameCounter > 0 {
@@ -375,6 +409,9 @@ func (s *Session) FactoryReset(ctx context.Context) error {
 	_ = s.ez.LeaveNetwork(ctx)
 	err := s.ez.TokenFactoryReset(ctx, false, false)
 	s.invalidateLocalEndpoint()
+	s.stackCfgMu.Lock()
+	s.stackConfigured = false
+	s.stackCfgMu.Unlock()
 	return err
 }
 
