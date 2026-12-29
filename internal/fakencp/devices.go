@@ -44,12 +44,16 @@ type FakeAttr struct {
 
 // FakeDevice is a joined end device the fake NCP can answer for.
 type FakeDevice struct {
-	EUI64     ezsp.EUI64
-	NWK       uint16
-	NodeType  byte
-	Mfr       string
-	Model     string
-	Endpoints []FakeEndpoint
+	EUI64    ezsp.EUI64
+	NWK      uint16
+	NodeType byte
+	// SuppressReads lists clusters whose Read Attributes commands are
+	// silently ignored, like a sleepy device that does not answer before
+	// the host's ZCL read timeout.
+	SuppressReads []uint16
+	Mfr           string
+	Model         string
+	Endpoints     []FakeEndpoint
 }
 
 func DefaultSensor() FakeDevice {
@@ -176,6 +180,7 @@ func (n *NCP) Device(nwk uint16) (FakeDevice, bool) {
 
 func cloneFakeDevice(d FakeDevice) FakeDevice {
 	cp := d
+	cp.SuppressReads = append([]uint16(nil), d.SuppressReads...)
 	cp.Endpoints = make([]FakeEndpoint, len(d.Endpoints))
 	for i, ep := range d.Endpoints {
 		cp.Endpoints[i] = ep
