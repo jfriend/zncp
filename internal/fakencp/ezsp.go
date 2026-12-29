@@ -608,6 +608,9 @@ func (n *NCP) zclReply(d *FakeDevice, aps ezsp.APSFrame, msg []byte) []byte {
 	}
 	switch {
 	case !zf.ClusterSpecific && zf.Command == zcl.CmdReadAttributes:
+		if n.suppressesRead(d, aps.ClusterID) {
+			return nil
+		}
 		return n.zclReadRsp(d, aps, zf, ep)
 	case !zf.ClusterSpecific && zf.Command == zcl.CmdWriteAttributes:
 		return n.zclWriteRsp(d, aps, zf, ep)
@@ -771,6 +774,17 @@ func (n *NCP) zclReadRsp(d *FakeDevice, aps ezsp.APSFrame, zf zcl.Frame, ep *Fak
 		SourceEndpoint: aps.DestinationEndpoint, DestinationEndpoint: aps.SourceEndpoint,
 		Sequence: zf.Seq,
 	}, out)
+}
+
+// suppressesRead reports whether the device silently ignores Read Attributes
+// commands for cluster.
+func (n *NCP) suppressesRead(d *FakeDevice, cluster uint16) bool {
+	for _, c := range d.SuppressReads {
+		if c == cluster {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *NCP) incoming(sender uint16, aps ezsp.APSFrame, contents []byte) []byte {

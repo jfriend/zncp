@@ -858,14 +858,20 @@ func (h *Host) Interview(ctx context.Context, ieee ezsp.EUI64) (device.Record, e
 			}
 		}
 		if hasBasic {
-			mfr, model, _ = h.ZCL.BasicIdentity(ctx, nwk, sd.Endpoint)
+			var idErr error
+			mfr, model, idErr = h.ZCL.BasicIdentity(ctx, nwk, sd.Endpoint)
+			if idErr != nil {
+				h.log().Warn("basic identity read failed",
+					slog.String("eui64", ieee.String()),
+					slog.Uint64("node_id", uint64(nwk)),
+					slog.Uint64("endpoint", uint64(sd.Endpoint)),
+					slog.String("error", idErr.Error()),
+				)
+			}
 			break
 		}
 	}
 	rec := device.FromInterview(ieee, nwk, mfr, model, sds)
-	if prev, ok := h.Catalog.Get(ieee); ok && prev.FriendlyName != "" {
-		rec.FriendlyName = prev.FriendlyName
-	}
 	// Best-effort IAS Zone type read so unknown Shelly model IDs can still be
 	// matched by water-leak / door-window zone type.
 	for _, sd := range sds {
@@ -908,13 +914,30 @@ func (h *Host) Interview(ctx context.Context, ieee ezsp.EUI64) (device.Record, e
 			}
 		}
 	}
+	// A re-interview must not drop an identity that is already known: a sleepy
+	// device can miss the Basic read, and the model chooses the device's
+	// converter and profile downstream. Keep each field separately so a
+	// partially answered read still refreshes what it did return (#21). The
+	// previous record is read here, after the long tail of interview reads, so
+	// an operator's forget during the interview is not undone by a stale copy.
+	if prev, ok := h.Catalog.Get(ieee); ok {
+		if rec.Manufacturer == "" {
+			rec.Manufacturer = prev.Manufacturer
+		}
+		if rec.Model == "" {
+			rec.Model = prev.Model
+		}
+		if prev.FriendlyName != "" {
+			rec.FriendlyName = prev.FriendlyName
+		}
+	}
 	if def, ok := h.Converters.MatchIASZone(rec.Manufacturer, rec.Model, h.iasZoneType(ieee)); ok && def.AfterInterview != nil {
 		_ = def.AfterInterview(ctx, h, rec)
 	}
 	if err := h.Catalog.Upsert(rec); err != nil {
 		return rec, err
 	}
-	h.emit(Event{Kind: EventInfo, IEEE: ieee, NWK: nwk, Message: fmt.Sprintf("interviewed %s %s", mfr, model)})
+	h.emit(Event{Kind: EventInfo, IEEE: ieee, NWK: nwk, Message: fmt.Sprintf("interviewed %s %s", rec.Manufacturer, rec.Model)})
 	return rec, nil
 }
 
