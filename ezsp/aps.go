@@ -7,7 +7,7 @@ import (
 
 // EmberOutgoingMessageType
 const (
-	OutDirect    byte = 0x00
+	OutDirect          byte = 0x00
 	OutViaAddressTable byte = 0x01
 	OutViaBinding      byte = 0x02
 	OutMulticast       byte = 0x03
@@ -16,28 +16,28 @@ const (
 
 // EmberIncomingMessageType
 const (
-	InUnicast         byte = 0x00
-	InUnicastReply    byte = 0x01
-	InMulticast       byte = 0x02
+	InUnicast           byte = 0x00
+	InUnicastReply      byte = 0x01
+	InMulticast         byte = 0x02
 	InMulticastLoopback byte = 0x03
-	InBroadcast       byte = 0x04
+	InBroadcast         byte = 0x04
 	InBroadcastLoopback byte = 0x05
-	InManyToOne       byte = 0x06
+	InManyToOne         byte = 0x06
 )
 
 // Common broadcast addresses.
 const (
-	BroadcastAllDevices   uint16 = 0xFFFF
+	BroadcastAllDevices    uint16 = 0xFFFF
 	BroadcastRoutersCoords uint16 = 0xFFFC
-	BroadcastRxOnWhenIdle uint16 = 0xFFFD
+	BroadcastRxOnWhenIdle  uint16 = 0xFFFD
 )
 
 // EmberApsOption bits used by the host.
 const (
-	APSOptionNONE            uint16 = 0x0000
-	APSOptionEncryption      uint16 = 0x0020
-	APSOptionRetry           uint16 = 0x0040
-	APSOptionEnableRouteDiscovery uint16 = 0x0100
+	APSOptionNONE                   uint16 = 0x0000
+	APSOptionEncryption             uint16 = 0x0020
+	APSOptionRetry                  uint16 = 0x0040
+	APSOptionEnableRouteDiscovery   uint16 = 0x0100
 	APSOptionEnableAddressDiscovery uint16 = 0x1000
 )
 
@@ -88,14 +88,14 @@ func DecodeAPSFrame(p []byte) (APSFrame, error) {
 
 // IncomingMessage is the EZSP v13 incomingMessageHandler payload.
 type IncomingMessage struct {
-	Type          byte
-	APS           APSFrame
-	LastHopLQI    byte
-	LastHopRSSI   int8
-	Sender        uint16
-	BindingIndex  byte
-	AddressIndex  byte
-	Contents      []byte
+	Type         byte
+	APS          APSFrame
+	LastHopLQI   byte
+	LastHopRSSI  int8
+	Sender       uint16
+	BindingIndex byte
+	AddressIndex byte
+	Contents     []byte
 }
 
 func DecodeIncomingMessage(p []byte) (IncomingMessage, error) {
@@ -257,6 +257,66 @@ func EncodeLVBytes(msg []byte) ([]byte, error) {
 	out := make([]byte, 0, 1+len(msg))
 	out = append(out, byte(len(msg)))
 	out = append(out, msg...)
+	return out, nil
+}
+
+// IncomingRouteRecord is the EZSP incomingRouteRecordHandler payload
+// (0x0059, UG600 "Messaging Frames"): a passive route record the NCP
+// reports when a routed packet arrives carrying its relay chain. Wire:
+// source (uint16 LE), sourceEui (EUI64 LE), lastHopLqi (uint8),
+// lastHopRssi (int8), relayCount (uint8), relayList (relayCount uint16
+// LE node IDs). Relays are in the order they appended themselves to the
+// record as the packet travelled toward the coordinator — first hop
+// from the source first — and do not include the source or the
+// coordinator (0x0000). Capturing it costs no extra radio traffic.
+type IncomingRouteRecord struct {
+	Source      uint16
+	SourceEUI64 EUI64
+	LastHopLQI  byte
+	LastHopRSSI int8
+	Relays      []uint16
+}
+
+// DecodeIncomingRouteRecord reads incomingRouteRecordHandler params.
+func DecodeIncomingRouteRecord(p []byte) (IncomingRouteRecord, error) {
+	// source(2) + sourceEui(8) + lqi(1) + rssi(1) + relayCount(1)
+	if len(p) < 13 {
+		return IncomingRouteRecord{}, ErrShort
+	}
+	eui, err := DecodeEUI64LE(p[2:10])
+	if err != nil {
+		return IncomingRouteRecord{}, err
+	}
+	n := int(p[12])
+	if len(p) < 13+2*n {
+		return IncomingRouteRecord{}, ErrShort
+	}
+	rr := IncomingRouteRecord{
+		Source:      binary.LittleEndian.Uint16(p[0:2]),
+		SourceEUI64: eui,
+		LastHopLQI:  p[10],
+		LastHopRSSI: int8(p[11]),
+		Relays:      make([]uint16, 0, n),
+	}
+	for i := 0; i < n; i++ {
+		rr.Relays = append(rr.Relays, binary.LittleEndian.Uint16(p[13+2*i:15+2*i]))
+	}
+	return rr, nil
+}
+
+// EncodeIncomingRouteRecord marshals incomingRouteRecordHandler params
+// (fake NCP / tests).
+func EncodeIncomingRouteRecord(rr IncomingRouteRecord) ([]byte, error) {
+	if len(rr.Relays) > 255 {
+		return nil, fmt.Errorf("ezsp: route record relays %d exceeds uint8 relayCount", len(rr.Relays))
+	}
+	out := make([]byte, 0, 13+2*len(rr.Relays))
+	out = binary.LittleEndian.AppendUint16(out, rr.Source)
+	out = append(out, EncodeEUI64LE(rr.SourceEUI64)...)
+	out = append(out, rr.LastHopLQI, byte(rr.LastHopRSSI), byte(len(rr.Relays)))
+	for _, r := range rr.Relays {
+		out = binary.LittleEndian.AppendUint16(out, r)
+	}
 	return out, nil
 }
 

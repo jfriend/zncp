@@ -117,8 +117,9 @@ func (h *Host) handleClusterCommand(ctx context.Context, msg ezsp.IncomingMessag
 		Endpoint: ep, Cluster: cluster, Command: zf.Command,
 		Payload: append([]byte(nil), zf.Payload...), ManufCode: zf.ManufacturerCode,
 		DirectionToClient: zf.DirectionToClient,
-		Attrs:             attrs,
-		Message:           fmt.Sprintf("zcl cmd 0x%02x", zf.Command),
+		Attrs:             stampLinkMetrics(attrs, msg),
+		LastHopLQI:        msg.LastHopLQI, LastHopRSSI: msg.LastHopRSSI,
+		Message: fmt.Sprintf("zcl cmd 0x%02x", zf.Command),
 	})
 }
 

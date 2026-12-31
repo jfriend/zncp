@@ -32,7 +32,14 @@ type NCP struct {
 	StackVersion    uint16
 	EUI64           ezsp.EUI64
 
-	mu    sync.Mutex
+	mu sync.Mutex
+	// hopMu guards hopMetrics separately: incoming() runs with mu
+	// already held on some paths, so it cannot take mu.
+	hopMu      sync.Mutex
+	hopMetrics map[uint16]struct {
+		lqi  byte
+		rssi int8
+	}
 	frmTx uint8
 	frmRx uint8
 	ackRx uint8

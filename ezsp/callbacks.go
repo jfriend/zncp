@@ -48,6 +48,8 @@ func FrameName(id uint16) string {
 		return "messageSentHandler"
 	case IDIncomingMessageHandler:
 		return "incomingMessageHandler"
+	case IDIncomingRouteRecordHandler:
+		return "incomingRouteRecordHandler"
 	case IDGetChildData:
 		return "getChildData"
 	case IDGetConfigurationValue:

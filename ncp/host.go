@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sort"
 	"sync"
 	"time"
 
@@ -25,6 +26,7 @@ const (
 	EventReadRequest = "read_request"
 	EventInfo        = "info"
 	EventRawIncoming = "incoming"
+	EventRouteRecord = "route_record"
 )
 
 // Event is a host-level notification for CLI / plugins.
@@ -41,6 +43,15 @@ type Event struct {
 	ManufCode         uint16
 	DirectionToClient bool
 	Attrs             []converter.Event
+	// LastHopLQI (0-255) and LastHopRSSI (dBm) are the passive metrics
+	// of the incoming frame this event came from, decoded from EZSP
+	// incomingMessageHandler / incomingRouteRecordHandler (#17). Zero
+	// on events not derived from a received frame.
+	LastHopLQI  uint8
+	LastHopRSSI int8
+	// Relays is set only on EventRouteRecord events: the wire-order
+	// relay list from incomingRouteRecordHandler.
+	Relays []uint16
 }
 
 type pendingKey struct {
@@ -83,6 +94,42 @@ type Host struct {
 	joinMu    sync.Mutex
 	joinOpen  bool
 	joinUntil time.Time // zero while joinOpen means indefinite (duration 255)
+
+	routesMu sync.RWMutex
+	routes   map[uint16]RouteRecord // passive relay chains by source NWK (#17)
+	lastHop  map[uint16]LinkMetrics // latest passive LQI/RSSI by sender NWK (#17)
+}
+
+// RouteRecord is a passive per-source relay chain captured from EZSP
+// incomingRouteRecordHandler (0x0059) (#17). Relays is the wire-order
+// list (first hop from the source first, coordinator excluded); use
+// Path for the full device -> ... -> coordinator chain.
+type RouteRecord struct {
+	SourceNWK   uint16
+	SourceEUI64 ezsp.EUI64
+	Relays      []uint16
+	LastHopLQI  uint8
+	LastHopRSSI int8
+	MeasuredAt  time.Time
+}
+
+// Path returns the ordered NWK chain source -> relay(s) -> coordinator
+// (0x0000). A direct 1-hop source has no relays, so its path is
+// [source, 0x0000].
+func (r RouteRecord) Path() []uint16 {
+	path := make([]uint16, 0, len(r.Relays)+2)
+	path = append(path, r.SourceNWK)
+	path = append(path, r.Relays...)
+	path = append(path, 0x0000)
+	return path
+}
+
+// LinkMetrics is the latest passive last-hop reading for a sender.
+type LinkMetrics struct {
+	NWK        uint16
+	LQI        uint8
+	RSSI       int8
+	MeasuredAt time.Time
 }
 
 // HostOptions configures StartHostWithOptions. The zero value is valid.
@@ -178,6 +225,8 @@ func StartHostWithOptions(ctx context.Context, s *Session, cat *device.Catalog, 
 		events:       make(chan Event, 128),
 		readHandlers: make(map[uint16]ClusterReadHandler),
 		iasZoneTypes: make(map[ezsp.EUI64]uint16),
+		routes:       make(map[uint16]RouteRecord),
+		lastHop:      make(map[uint16]LinkMetrics),
 		logger:       opts.Logger,
 	}
 	h.ZDO = &zdo.Client{T: h}
@@ -537,11 +586,126 @@ func (h *Host) handleFrame(ctx context.Context, f ezsp.Frame) {
 		if err != nil {
 			return
 		}
+		h.noteLastHop(msg)
 		if h.deliverPending(msg) {
 			return
 		}
 		h.handleIncoming(ctx, msg)
+	case ezsp.IDIncomingRouteRecordHandler:
+		rr, err := ezsp.DecodeIncomingRouteRecord(f.Params)
+		if err != nil {
+			h.log().Warn("malformed incomingRouteRecordHandler", "error", err, "params_len", len(f.Params))
+			return
+		}
+		rec := h.noteRouteRecord(rr)
+		h.emit(Event{
+			Kind: EventRouteRecord, IEEE: rec.SourceEUI64, NWK: rec.SourceNWK,
+			LastHopLQI: rec.LastHopLQI, LastHopRSSI: rec.LastHopRSSI,
+			Relays:  append([]uint16(nil), rec.Relays...),
+			Message: fmt.Sprintf("route record via %d relay(s)", len(rec.Relays)),
+		})
 	}
+}
+
+// noteLastHop records the passive final-hop metrics of a received
+// frame for LastHopMetrics queries (#17). No radio traffic is sent.
+func (h *Host) noteLastHop(msg ezsp.IncomingMessage) {
+	h.routesMu.Lock()
+	if h.lastHop == nil {
+		h.lastHop = make(map[uint16]LinkMetrics)
+	}
+	h.lastHop[msg.Sender] = LinkMetrics{
+		NWK: msg.Sender, LQI: msg.LastHopLQI, RSSI: msg.LastHopRSSI, MeasuredAt: time.Now(),
+	}
+	h.routesMu.Unlock()
+}
+
+// noteRouteRecord stores a passive route record and returns the stored
+// copy (#17).
+func (h *Host) noteRouteRecord(rr ezsp.IncomingRouteRecord) RouteRecord {
+	rec := RouteRecord{
+		SourceNWK:   rr.Source,
+		SourceEUI64: rr.SourceEUI64,
+		Relays:      append([]uint16(nil), rr.Relays...),
+		LastHopLQI:  rr.LastHopLQI,
+		LastHopRSSI: rr.LastHopRSSI,
+		MeasuredAt:  time.Now(),
+	}
+	h.routesMu.Lock()
+	if h.routes == nil {
+		h.routes = make(map[uint16]RouteRecord)
+	}
+	h.routes[rec.SourceNWK] = rec
+	h.routesMu.Unlock()
+	return rec
+}
+
+// RouteRecordFor returns the latest passive route record for a source
+// NWK address, if one has been captured (#17).
+func (h *Host) RouteRecordFor(nwk uint16) (RouteRecord, bool) {
+	h.routesMu.RLock()
+	defer h.routesMu.RUnlock()
+	rec, ok := h.routes[nwk]
+	if !ok {
+		return RouteRecord{}, false
+	}
+	rec.Relays = append([]uint16(nil), rec.Relays...)
+	return rec, true
+}
+
+// RouteRecords returns all captured passive route records sorted by
+// source NWK address (#17).
+func (h *Host) RouteRecords() []RouteRecord {
+	h.routesMu.RLock()
+	defer h.routesMu.RUnlock()
+	out := make([]RouteRecord, 0, len(h.routes))
+	for _, rec := range h.routes {
+		rec.Relays = append([]uint16(nil), rec.Relays...)
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SourceNWK < out[j].SourceNWK })
+	return out
+}
+
+// RouteRecordByEUI64 returns the latest passive route record whose
+// source IEEE matches, if one has been captured (#17).
+func (h *Host) RouteRecordByEUI64(ieee ezsp.EUI64) (RouteRecord, bool) {
+	h.routesMu.RLock()
+	defer h.routesMu.RUnlock()
+	rec, ok := h.routesByEUI64Locked(ieee)
+	if !ok {
+		return RouteRecord{}, false
+	}
+	rec.Relays = append([]uint16(nil), rec.Relays...)
+	return rec, true
+}
+
+func (h *Host) routesByEUI64Locked(ieee ezsp.EUI64) (RouteRecord, bool) {
+	for _, rec := range h.routes {
+		if rec.SourceEUI64 == ieee {
+			return rec, true
+		}
+	}
+	return RouteRecord{}, false
+}
+
+// LastHopMetrics returns the latest passive LQI/RSSI reading seen from
+// a sender NWK address (#17).
+func (h *Host) LastHopMetrics(nwk uint16) (LinkMetrics, bool) {
+	h.routesMu.RLock()
+	defer h.routesMu.RUnlock()
+	m, ok := h.lastHop[nwk]
+	return m, ok
+}
+
+// stampLinkMetrics copies a frame's passive link metrics onto decoded
+// converter events (#17).
+func stampLinkMetrics(attrs []converter.Event, msg ezsp.IncomingMessage) []converter.Event {
+	for i := range attrs {
+		attrs[i].LastHopLQI = msg.LastHopLQI
+		attrs[i].LastHopRSSI = msg.LastHopRSSI
+	}
+	return attrs
 }
 
 func (h *Host) deliverPending(msg ezsp.IncomingMessage) bool {
@@ -599,11 +763,11 @@ func (h *Host) handleIncoming(ctx context.Context, msg ezsp.IncomingMessage) {
 		if err != nil {
 			return
 		}
-		h.emit(Event{Kind: EventAnnounce, IEEE: ann.EUI64, NWK: ann.NWK, Message: "device announce"})
+		h.emit(Event{Kind: EventAnnounce, IEEE: ann.EUI64, NWK: ann.NWK, LastHopLQI: msg.LastHopLQI, LastHopRSSI: msg.LastHopRSSI, Message: "device announce"})
 		return
 	}
 	if msg.APS.ProfileID != ezsp.ProfileHA {
-		h.emit(Event{Kind: EventRawIncoming, NWK: msg.Sender, Message: fmt.Sprintf("aps cluster 0x%04x %d bytes", msg.APS.ClusterID, len(msg.Contents))})
+		h.emit(Event{Kind: EventRawIncoming, NWK: msg.Sender, LastHopLQI: msg.LastHopLQI, LastHopRSSI: msg.LastHopRSSI, Message: fmt.Sprintf("aps cluster 0x%04x %d bytes", msg.APS.ClusterID, len(msg.Contents))})
 		return
 	}
 	zf, err := zcl.DecodeFrame(msg.Contents)
@@ -624,6 +788,7 @@ func (h *Host) handleIncoming(ctx context.Context, msg ezsp.IncomingMessage) {
 	}
 	h.emit(Event{
 		Kind: EventRawIncoming, NWK: msg.Sender,
+		LastHopLQI: msg.LastHopLQI, LastHopRSSI: msg.LastHopRSSI,
 		Message: fmt.Sprintf("zcl cluster 0x%04x cmd 0x%02x", msg.APS.ClusterID, zf.Command),
 	})
 }
@@ -663,7 +828,7 @@ func (h *Host) handleReportAttributes(ctx context.Context, msg ezsp.IncomingMess
 			}
 		}
 	}
-	h.emit(Event{Kind: EventReport, IEEE: ieee, NWK: msg.Sender, Attrs: attrs, Message: "report"})
+	h.emit(Event{Kind: EventReport, IEEE: ieee, NWK: msg.Sender, Attrs: stampLinkMetrics(attrs, msg), LastHopLQI: msg.LastHopLQI, LastHopRSSI: msg.LastHopRSSI, Message: "report"})
 }
 
 func (h *Host) setIASZoneType(ieee ezsp.EUI64, zoneType uint16) {

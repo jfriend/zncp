@@ -51,9 +51,14 @@ type FakeDevice struct {
 	// silently ignored, like a sleepy device that does not answer before
 	// the host's ZCL read timeout.
 	SuppressReads []uint16
-	Mfr           string
-	Model         string
-	Endpoints     []FakeEndpoint
+	// HasLastHopMetrics, when true, makes device-originated frames
+	// carry LastHopLQI/LastHopRSSI instead of the defaults (200, 0).
+	HasLastHopMetrics bool
+	LastHopLQI        byte
+	LastHopRSSI       int8
+	Mfr               string
+	Model             string
+	Endpoints         []FakeEndpoint
 }
 
 func DefaultSensor() FakeDevice {
@@ -160,10 +165,27 @@ func (n *NCP) ensureDevices() {
 // AddDevice registers a simulated joined device.
 func (n *NCP) AddDevice(d FakeDevice) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	n.ensureDevices()
 	cp := cloneFakeDevice(d)
 	n.devices[d.NWK] = &cp
+	n.mu.Unlock()
+
+	n.hopMu.Lock()
+	if n.hopMetrics == nil {
+		n.hopMetrics = make(map[uint16]struct {
+			lqi  byte
+			rssi int8
+		})
+	}
+	if d.HasLastHopMetrics {
+		n.hopMetrics[d.NWK] = struct {
+			lqi  byte
+			rssi int8
+		}{lqi: d.LastHopLQI, rssi: d.LastHopRSSI}
+	} else {
+		delete(n.hopMetrics, d.NWK)
+	}
+	n.hopMu.Unlock()
 }
 
 // Device returns a copy of a simulated device by NWK, or false if missing.
@@ -204,6 +226,16 @@ func cloneFakeDevice(d FakeDevice) FakeDevice {
 // InjectIncoming pushes an incomingMessageHandler callback on the active ASH link.
 func (n *NCP) InjectIncoming(msg ezsp.IncomingMessage) error {
 	return n.injectCallback(ezsp.IDIncomingMessageHandler, encodeIncoming(msg))
+}
+
+// InjectRouteRecord pushes an incomingRouteRecordHandler callback
+// (0x0059) on the active ASH link (#17).
+func (n *NCP) InjectRouteRecord(rr ezsp.IncomingRouteRecord) error {
+	p, err := ezsp.EncodeIncomingRouteRecord(rr)
+	if err != nil {
+		return err
+	}
+	return n.injectCallback(ezsp.IDIncomingRouteRecordHandler, p)
 }
 
 // InjectTrustCenterJoin pushes a trustCenterJoinHandler callback (0x0024).

@@ -788,8 +788,14 @@ func (n *NCP) suppressesRead(d *FakeDevice, cluster uint16) bool {
 }
 
 func (n *NCP) incoming(sender uint16, aps ezsp.APSFrame, contents []byte) []byte {
+	lqi, rssi := byte(200), int8(0)
+	n.hopMu.Lock()
+	if m, ok := n.hopMetrics[sender]; ok {
+		lqi, rssi = m.lqi, m.rssi
+	}
+	n.hopMu.Unlock()
 	msg := ezsp.IncomingMessage{
-		Type: ezsp.InUnicast, APS: aps, LastHopLQI: 200, Sender: sender, Contents: contents,
+		Type: ezsp.InUnicast, APS: aps, LastHopLQI: lqi, LastHopRSSI: rssi, Sender: sender, Contents: contents,
 	}
 	return n.callback(ezsp.IDIncomingMessageHandler, encodeIncoming(msg))
 }
