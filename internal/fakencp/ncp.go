@@ -31,6 +31,11 @@ type NCP struct {
 	StackType       uint8
 	StackVersion    uint16
 	EUI64           ezsp.EUI64
+	// NeighborTable and RouteTable seed the coordinator's own EZSP
+	// neighbor/route tables (getNeighbor / getRouteTableEntry) (#18).
+	// Set them before Pipe/Listen; reads are under mu.
+	NeighborTable []ezsp.Neighbor
+	RouteTable    []ezsp.RouteTableEntry
 
 	mu    sync.Mutex
 	frmTx uint8

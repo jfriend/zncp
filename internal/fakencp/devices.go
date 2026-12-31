@@ -8,6 +8,7 @@ import (
 	"github.com/jfriend/zncp/converter"
 	"github.com/jfriend/zncp/ezsp"
 	"github.com/jfriend/zncp/zcl"
+	"github.com/jfriend/zncp/zdo"
 )
 
 // FakeEndpoint describes one simulated device endpoint.
@@ -51,6 +52,14 @@ type FakeDevice struct {
 	// silently ignored, like a sleepy device that does not answer before
 	// the host's ZCL read timeout.
 	SuppressReads []uint16
+	// Neighbors and Routes seed Mgmt_Lqi_req / Mgmt_Rtg_req answers,
+	// paginated 2 entries per response like typical stacks (#18).
+	Neighbors []zdo.NeighborEntry
+	Routes    []zdo.RoutingEntry
+	// MgmtLqiStatus / MgmtRtgStatus, when non-zero, are returned as
+	// the Mgmt_Lqi_rsp / Mgmt_Rtg_rsp status instead of SUCCESS.
+	MgmtLqiStatus byte
+	MgmtRtgStatus byte
 	Mfr           string
 	Model         string
 	Endpoints     []FakeEndpoint
@@ -181,6 +190,8 @@ func (n *NCP) Device(nwk uint16) (FakeDevice, bool) {
 func cloneFakeDevice(d FakeDevice) FakeDevice {
 	cp := d
 	cp.SuppressReads = append([]uint16(nil), d.SuppressReads...)
+	cp.Neighbors = append([]zdo.NeighborEntry(nil), d.Neighbors...)
+	cp.Routes = append([]zdo.RoutingEntry(nil), d.Routes...)
 	cp.Endpoints = make([]FakeEndpoint, len(d.Endpoints))
 	for i, ep := range d.Endpoints {
 		cp.Endpoints[i] = ep
