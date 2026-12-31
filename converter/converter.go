@@ -25,6 +25,12 @@ type Event struct {
 	Value    any
 	Unit     string
 	Raw      bool // true if this is an uninterpreted attribute
+	// LastHopLQI (0-255) and LastHopRSSI (dBm) are the passive link
+	// metrics of the frame that carried this report, stamped by the
+	// host from EZSP incomingMessageHandler. They describe only the
+	// final hop into the coordinator (#17).
+	LastHopLQI  uint8
+	LastHopRSSI int8
 }
 
 // Definition matches a manufacturer/model and optionally decodes extra clusters.

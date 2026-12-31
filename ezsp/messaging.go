@@ -8,27 +8,28 @@ import (
 
 // Additional frame IDs for messaging / TC / config (UG100).
 const (
-	IDPermitJoining          uint16 = 0x0022
-	IDChildJoinHandler       uint16 = 0x0023
-	IDTrustCenterJoinHandler uint16 = 0x0024
-	IDSendUnicast            uint16 = 0x0034
-	IDSendBroadcast          uint16 = 0x0036
-	IDSendMulticast          uint16 = 0x0038
-	IDMessageSentHandler     uint16 = 0x003F
-	IDIncomingMessageHandler uint16 = 0x0045
-	IDGetChildData           uint16 = 0x004A
-	IDSetConfigurationValue  uint16 = 0x0053
-	IDGetConfigurationValue  uint16 = 0x0052
-	IDSetPolicy              uint16 = 0x0055
-	IDGetPolicy              uint16 = 0x0056
-	IDLookupEUI64ByNodeId    uint16 = 0x0061
-	IDLookupNodeIdByEUI64    uint16 = 0x0060
-	IDAddEndpoint            uint16 = 0x0002
-	IDSetManufacturerCode    uint16 = 0x0015
-	IDClearKeyTable          uint16 = 0x00B1
-	IDAddTransientLinkKey    uint16 = 0x00AF
-	IDClearTransientLinkKeys uint16 = 0x006B
-	IDImportTransientKey     uint16 = 0x0111
+	IDPermitJoining              uint16 = 0x0022
+	IDChildJoinHandler           uint16 = 0x0023
+	IDTrustCenterJoinHandler     uint16 = 0x0024
+	IDSendUnicast                uint16 = 0x0034
+	IDSendBroadcast              uint16 = 0x0036
+	IDSendMulticast              uint16 = 0x0038
+	IDMessageSentHandler         uint16 = 0x003F
+	IDIncomingMessageHandler     uint16 = 0x0045
+	IDIncomingRouteRecordHandler uint16 = 0x0059
+	IDGetChildData               uint16 = 0x004A
+	IDSetConfigurationValue      uint16 = 0x0053
+	IDGetConfigurationValue      uint16 = 0x0052
+	IDSetPolicy                  uint16 = 0x0055
+	IDGetPolicy                  uint16 = 0x0056
+	IDLookupEUI64ByNodeId        uint16 = 0x0061
+	IDLookupNodeIdByEUI64        uint16 = 0x0060
+	IDAddEndpoint                uint16 = 0x0002
+	IDSetManufacturerCode        uint16 = 0x0015
+	IDClearKeyTable              uint16 = 0x00B1
+	IDAddTransientLinkKey        uint16 = 0x00AF
+	IDClearTransientLinkKeys     uint16 = 0x006B
+	IDImportTransientKey         uint16 = 0x0111
 )
 
 // EzspConfigId values (UG100/bellows EzspConfigId). Several IDs were
