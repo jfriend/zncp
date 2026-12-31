@@ -29,14 +29,17 @@ type Endpoint struct {
 
 // Record is one interviewed device in the local catalog.
 type Record struct {
-	IEEE           string     `json:"ieee"`
-	NWK            string     `json:"nwk,omitempty"`
-	FriendlyName   string     `json:"friendly_name,omitempty"`
-	Manufacturer   string     `json:"manufacturer,omitempty"`
-	Model          string     `json:"model,omitempty"`
-	InterviewedAt  string     `json:"interviewed_at,omitempty"`
-	Endpoints      []Endpoint `json:"endpoints,omitempty"`
-	LastSeenAt     string     `json:"last_seen_at,omitempty"`
+	IEEE         string `json:"ieee"`
+	NWK          string `json:"nwk,omitempty"`
+	FriendlyName string `json:"friendly_name,omitempty"`
+	Manufacturer string `json:"manufacturer,omitempty"`
+	Model        string `json:"model,omitempty"`
+	// LogicalType is the ZDO Node Descriptor logical type:
+	// "coordinator", "router", "end_device", or "" when unknown (#19).
+	LogicalType   string     `json:"logical_type,omitempty"`
+	InterviewedAt string     `json:"interviewed_at,omitempty"`
+	Endpoints     []Endpoint `json:"endpoints,omitempty"`
+	LastSeenAt    string     `json:"last_seen_at,omitempty"`
 }
 
 type fileDoc struct {
@@ -146,7 +149,7 @@ func FromInterview(ieee ezsp.EUI64, nwk uint16, mfr, model string, sds []zdo.Sim
 	for _, sd := range sds {
 		eps = append(eps, Endpoint{
 			ID: sd.Endpoint, ProfileID: sd.ProfileID, DeviceID: sd.DeviceID,
-			InClusters: append([]uint16(nil), sd.InClusters...),
+			InClusters:  append([]uint16(nil), sd.InClusters...),
 			OutClusters: append([]uint16(nil), sd.OutClusters...),
 		})
 	}

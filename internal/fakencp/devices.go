@@ -51,9 +51,16 @@ type FakeDevice struct {
 	// silently ignored, like a sleepy device that does not answer before
 	// the host's ZCL read timeout.
 	SuppressReads []uint16
-	Mfr           string
-	Model         string
-	Endpoints     []FakeEndpoint
+	// LogicalType optionally declares the ZDO Node Descriptor logical
+	// type answered to Node_Desc_req ("coordinator", "router",
+	// "end_device"); empty derives it from NodeType (#19).
+	LogicalType string
+	// NoNodeDesc makes the device silently ignore Node_Desc_req,
+	// like a sleepy device that never answers (#19 fallback tests).
+	NoNodeDesc bool
+	Mfr        string
+	Model      string
+	Endpoints  []FakeEndpoint
 }
 
 func DefaultSensor() FakeDevice {
@@ -107,6 +114,21 @@ func DefaultDimmer() FakeDevice {
 			ID: 1, ProfileID: ezsp.ProfileHA, DeviceID: 0x0101,
 			InClusters: []uint16{zcl.ClusterBasic, zcl.ClusterOnOff, zcl.ClusterLevelControl},
 			OnOff:      true, Level: 128,
+		}},
+	}
+}
+
+// DefaultPureRouter is a dedicated repeater exposing only the Basic
+// cluster (#19 / circus-ringmaster #3439 classification tests).
+func DefaultPureRouter() FakeDevice {
+	eui, _ := ezsp.ParseEUI64("00124b00abcdef01")
+	return FakeDevice{
+		EUI64: eui, NWK: 0x3300, NodeType: ezsp.NodeTypeRouter,
+		LogicalType: "router",
+		Mfr:         "TestCo", Model: "REPEATER-1",
+		Endpoints: []FakeEndpoint{{
+			ID: 1, ProfileID: ezsp.ProfileHA, DeviceID: 0x0008,
+			InClusters: []uint16{zcl.ClusterBasic},
 		}},
 	}
 }
