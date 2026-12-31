@@ -479,6 +479,45 @@ func (n *NCP) ezspReply(payload []byte) (reply []byte, callbacks [][]byte) {
 		p = append(p, d.NodeType)
 		return n.rsp(f, ezsp.IDGetChildData, p), nil
 
+	case ezsp.IDNeighborCount:
+		n.mu.Lock()
+		c := byte(len(n.NeighborTable))
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDNeighborCount, []byte{c}), nil
+
+	case ezsp.IDGetNeighbor:
+		if len(f.Params) < 1 {
+			return n.rsp(f, ezsp.IDGetNeighbor, n.tableFailParams()), nil
+		}
+		idx := int(f.Params[0])
+		n.mu.Lock()
+		var p []byte
+		if idx < len(n.NeighborTable) {
+			p = n.tableOKParams(ezsp.EncodeNeighbor(n.NeighborTable[idx]))
+		} else {
+			p = n.tableFailParams()
+		}
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDGetNeighbor, p), nil
+
+	case ezsp.IDGetRouteTableEntry:
+		if len(f.Params) < 1 {
+			return n.rsp(f, ezsp.IDGetRouteTableEntry, n.tableFailParams()), nil
+		}
+		idx := int(f.Params[0])
+		n.mu.Lock()
+		var p []byte
+		if idx < len(n.RouteTable) {
+			p = n.tableOKParams(ezsp.EncodeRouteTableEntry(n.RouteTable[idx]))
+		} else {
+			// Unused entry, as on real firmware beyond the filled rows.
+			p = n.tableOKParams(ezsp.EncodeRouteTableEntry(ezsp.RouteTableEntry{
+				Destination: 0xFFFF, NextHop: 0xFFFF, Status: ezsp.RouteStatusUnused,
+			}))
+		}
+		n.mu.Unlock()
+		return n.rsp(f, ezsp.IDGetRouteTableEntry, p), nil
+
 	case ezsp.IDSendUnicast:
 		return n.handleSendUnicast(f)
 
@@ -574,6 +613,24 @@ func (n *NCP) zdoReply(d *FakeDevice, aps ezsp.APSFrame, msg []byte) []byte {
 		return n.incoming(d.NWK, ezsp.APSFrame{
 			ProfileID: ezsp.ProfileZDO, ClusterID: zdo.ClusterSimpleDescRsp, Sequence: seq,
 		}, payload)
+	case zdo.ClusterMgmtLqiReq:
+		if len(msg) < 2 {
+			return nil
+		}
+		start := int(msg[1])
+		page := pageNeighbors(d.Neighbors, start)
+		return n.incoming(d.NWK, ezsp.APSFrame{
+			ProfileID: ezsp.ProfileZDO, ClusterID: zdo.ClusterMgmtLqiRsp, Sequence: seq,
+		}, zdo.EncodeMgmtLqiRsp(seq, mgmtStatus(d.MgmtLqiStatus), byte(len(d.Neighbors)), byte(start), page))
+	case zdo.ClusterMgmtRtgReq:
+		if len(msg) < 2 {
+			return nil
+		}
+		start := int(msg[1])
+		page := pageRoutes(d.Routes, start)
+		return n.incoming(d.NWK, ezsp.APSFrame{
+			ProfileID: ezsp.ProfileZDO, ClusterID: zdo.ClusterMgmtRtgRsp, Sequence: seq,
+		}, zdo.EncodeMgmtRtgRsp(seq, mgmtStatus(d.MgmtRtgStatus), byte(len(d.Routes)), byte(start), page))
 	case zdo.ClusterBindReq:
 		return n.incoming(d.NWK, ezsp.APSFrame{
 			ProfileID: ezsp.ProfileZDO, ClusterID: zdo.ClusterBindRsp, Sequence: seq,
@@ -812,6 +869,53 @@ func (n *NCP) callback(id uint16, params []byte) []byte {
 		Params:        params,
 	}, true)
 	return out
+}
+
+const fakeMgmtPageSize = 2
+
+func mgmtStatus(forced byte) byte {
+	if forced != 0 {
+		return forced
+	}
+	return zdo.StatusSuccess
+}
+
+func pageNeighbors(all []zdo.NeighborEntry, start int) []zdo.NeighborEntry {
+	if start < 0 || start >= len(all) {
+		return nil
+	}
+	end := start + fakeMgmtPageSize
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[start:end]
+}
+
+func pageRoutes(all []zdo.RoutingEntry, start int) []zdo.RoutingEntry {
+	if start < 0 || start >= len(all) {
+		return nil
+	}
+	end := start + fakeMgmtPageSize
+	if end > len(all) {
+		end = len(all)
+	}
+	return all[start:end]
+}
+
+// tableOKParams/tableFailParams build v<14 EmberStatus / v14+
+// sl_status prefixed table responses. Callers hold n.mu.
+func (n *NCP) tableOKParams(entry []byte) []byte {
+	if n.ProtocolVersion >= 14 {
+		return append(slStatus(ezsp.SLStatusOK), entry...)
+	}
+	return append([]byte{ezsp.EmberSuccess}, entry...)
+}
+
+func (n *NCP) tableFailParams() []byte {
+	if n.ProtocolVersion >= 14 {
+		return slStatus(ezsp.SLStatusFail)
+	}
+	return []byte{0x01} // EMBER_ERR_FATAL
 }
 
 func exportKeyParams(key [16]byte, st uint32) []byte {

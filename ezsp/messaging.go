@@ -43,6 +43,8 @@ const (
 	ConfigBindingTableSize                   byte = 0x04
 	ConfigAddressTableSize                   byte = 0x05
 	ConfigMulticastTableSize                 byte = 0x06
+	ConfigRouteTableSize                     byte = 0x07
+	ConfigNeighborTableSize                  byte = 0x02
 	ConfigStackProfile                       byte = 0x0C
 	ConfigSecurityLevel                      byte = 0x0D
 	ConfigMaxHops                            byte = 0x10
