@@ -530,6 +530,24 @@ func (n *NCP) zdoReply(d *FakeDevice, aps ezsp.APSFrame, msg []byte) []byte {
 	}
 	seq := msg[0]
 	switch aps.ClusterID {
+	case zdo.ClusterNodeDescReq:
+		if d.NoNodeDesc {
+			return nil
+		}
+		lt := d.LogicalType
+		if lt == "" {
+			switch d.NodeType {
+			case ezsp.NodeTypeCoordinator:
+				lt = zdo.LogicalTypeCoordinator
+			case ezsp.NodeTypeRouter:
+				lt = zdo.LogicalTypeRouter
+			default:
+				lt = zdo.LogicalTypeEndDevice
+			}
+		}
+		return n.incoming(d.NWK, ezsp.APSFrame{
+			ProfileID: ezsp.ProfileZDO, ClusterID: zdo.ClusterNodeDescRsp, Sequence: seq,
+		}, zdo.EncodeNodeDescRsp(seq, zdo.StatusSuccess, d.NWK, zdo.NodeDescriptor{LogicalType: lt}))
 	case zdo.ClusterActiveEPReq:
 		payload := []byte{seq, zdo.StatusSuccess}
 		payload = binary.LittleEndian.AppendUint16(payload, d.NWK)

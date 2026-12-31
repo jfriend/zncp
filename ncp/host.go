@@ -871,7 +871,28 @@ func (h *Host) Interview(ctx context.Context, ieee ezsp.EUI64) (device.Record, e
 			break
 		}
 	}
+	// Best-effort ZDO Node Descriptor query for the device's logical
+	// type (#19). Placed after IAS enrollment above so a sleepy device
+	// is enrolled while still awake; bounded by a short timeout so a
+	// device that does not answer leaves LogicalType unknown ("")
+	// instead of failing the interview.
+	logicalType := ""
+	{
+		tctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		nd, ndErr := h.ZDO.NodeDescriptor(tctx, nwk)
+		cancel()
+		if ndErr != nil {
+			h.log().Warn("node descriptor read failed",
+				slog.String("eui64", ieee.String()),
+				slog.Uint64("node_id", uint64(nwk)),
+				slog.String("error", ndErr.Error()),
+			)
+		} else {
+			logicalType = nd.LogicalType
+		}
+	}
 	rec := device.FromInterview(ieee, nwk, mfr, model, sds)
+	rec.LogicalType = logicalType
 	// Best-effort IAS Zone type read so unknown Shelly model IDs can still be
 	// matched by water-leak / door-window zone type.
 	for _, sd := range sds {
@@ -926,6 +947,9 @@ func (h *Host) Interview(ctx context.Context, ieee ezsp.EUI64) (device.Record, e
 		}
 		if rec.Model == "" {
 			rec.Model = prev.Model
+		}
+		if rec.LogicalType == "" {
+			rec.LogicalType = prev.LogicalType
 		}
 		if prev.FriendlyName != "" {
 			rec.FriendlyName = prev.FriendlyName
