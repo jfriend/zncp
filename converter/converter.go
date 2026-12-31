@@ -8,7 +8,7 @@ package converter
 import (
 	"context"
 	"fmt"
-	"sync"
+	"sync/atomic"
 
 	"github.com/jfriend/zncp/device"
 	"github.com/jfriend/zncp/ezsp"
@@ -53,30 +53,114 @@ type Hooks interface {
 	CoordinatorEUI64(ctx context.Context) (ezsp.EUI64, error)
 }
 
-// Registry holds converter definitions.
+// registrySnapshot is an immutable definition set. Writers build a
+// new snapshot and swap it in atomically; readers only ever observe
+// a whole old or whole new set, never a partial one (#20).
+type registrySnapshot struct {
+	builtins []Definition
+	admin    []Definition
+}
+
+// Registry holds converter definitions in two layers: built-ins
+// (shipped Go definitions) and admin definitions (supplied at
+// runtime, e.g. built from data by ADR-0028 plugins). Match searches
+// the admin layer first, so an admin definition replaces a built-in
+// for the same manufacturer/model; removing the admin definition
+// (ReplaceAdmin) brings the built-in back. The zero value is an
+// empty registry. Safe for concurrent use.
 type Registry struct {
-	mu   sync.RWMutex
-	defs []Definition
+	snap atomic.Pointer[registrySnapshot]
 }
 
 func NewRegistry(defs ...Definition) *Registry {
 	r := &Registry{}
-	r.defs = append(r.defs, defs...)
+	r.snap.Store(&registrySnapshot{builtins: append([]Definition(nil), defs...)})
 	return r
 }
 
+func (r *Registry) current() *registrySnapshot {
+	if s := r.snap.Load(); s != nil {
+		return s
+	}
+	return &registrySnapshot{}
+}
+
+// swap atomically installs next built on top of the current snapshot.
+func (r *Registry) swap(mutate func(*registrySnapshot)) {
+	for {
+		old := r.current()
+		next := &registrySnapshot{
+			builtins: append([]Definition(nil), old.builtins...),
+			admin:    append([]Definition(nil), old.admin...),
+		}
+		mutate(next)
+		if r.snap.CompareAndSwap(old, next) {
+			return
+		}
+		// Lost a race with another writer (or the zero-value path
+		// where old is a fresh empty snapshot): retry on the latest.
+		if r.snap.Load() == nil {
+			if r.snap.CompareAndSwap(nil, next) {
+				return
+			}
+		}
+	}
+}
+
+// Register appends a built-in definition. Existing callers'
+// behaviour is unchanged: Match returns the first match in
+// registration order within the built-in layer.
 func (r *Registry) Register(d Definition) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.defs = append(r.defs, d)
+	r.swap(func(s *registrySnapshot) { s.builtins = append(s.builtins, d) })
+}
+
+// RegisterAdmin appends an administrator-supplied definition, which
+// Match prefers over any built-in for the same manufacturer/model.
+func (r *Registry) RegisterAdmin(d Definition) {
+	r.swap(func(s *registrySnapshot) { s.admin = append(s.admin, d) })
+}
+
+// Replace atomically replaces the built-in definitions, keeping the
+// admin layer. Concurrent Match calls see either the old or the new
+// built-in set, never a mixture.
+func (r *Registry) Replace(defs ...Definition) {
+	r.swap(func(s *registrySnapshot) { s.builtins = append([]Definition(nil), defs...) })
+}
+
+// ReplaceAdmin atomically replaces the admin definitions, keeping
+// the built-ins. ReplaceAdmin() with no arguments removes every
+// admin definition, restoring built-in matching.
+func (r *Registry) ReplaceAdmin(defs ...Definition) {
+	r.swap(func(s *registrySnapshot) { s.admin = append([]Definition(nil), defs...) })
+}
+
+// ReplaceAll atomically replaces both layers in a single swap: the
+// supported way for a running host's owner to rebuild its registry
+// beside the old one and swap it in without restarting (#20).
+func (r *Registry) ReplaceAll(builtins, admin []Definition) {
+	r.swap(func(s *registrySnapshot) {
+		s.builtins = append([]Definition(nil), builtins...)
+		s.admin = append([]Definition(nil), admin...)
+	})
+}
+
+// Definitions returns a snapshot copy of all definitions in match
+// order: admin definitions first, then built-ins.
+func (r *Registry) Definitions() []Definition {
+	s := r.current()
+	out := make([]Definition, 0, len(s.admin)+len(s.builtins))
+	out = append(out, s.admin...)
+	out = append(out, s.builtins...)
+	return out
 }
 
 func (r *Registry) Match(mfr, model string) (Definition, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, d := range r.defs {
-		if equalFold(d.Manufacturer, mfr) && equalFold(d.Model, model) {
-			return d, true
+	s := r.current()
+	for _, layer := range [][]Definition{s.admin, s.builtins} {
+		for _, d := range layer {
+			if equalFold(d.Manufacturer, mfr) && equalFold(d.Model, model) {
+				return d, true
+			}
 		}
 	}
 	return Definition{}, false
